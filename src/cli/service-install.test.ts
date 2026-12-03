@@ -8,7 +8,9 @@ import {
 	assertLinuxServiceSupported,
 	buildGlobalInstallCommand,
 	buildProvenanceCheckCommand,
+	addMissingStateDirPaths,
 	buildUseraddCommand,
+	resolveSbinCommand,
 	buildAppClusterContainerProbe,
 	parseAppClusterContainerNames,
 	parseConnectArgs,
@@ -227,6 +229,38 @@ describe('renderEnvFile', () => {
 	});
 });
 
+describe('state-dir host paths (tunnel install)', () => {
+	const STATE = '/var/lib/privos-app-cluster';
+	const EXPECTED = [
+		`MCP_NODE_IDENTITY_KEY_PATH=${STATE}/node-identity.json`,
+		`MCP_BROKER_ROOT=${STATE}/mcp-broker`,
+		`MCP_BROKER_STATE_ROOT=${STATE}/mcp-broker-state`,
+		`AGENT_DESIRED_STATE_PATH=${STATE}/agent-desired-state.json`,
+		`PROXY_INGRESS_SIGNING_KEY_PATH=${STATE}/ingress-signing-key.json`,
+	];
+
+	it('install points every host path the service writes into the state dir (none under /var/lib/privos or /run/privos)', () => {
+		const contents = renderEnvFile({ hubUrl: 'https://hub.example.com', pairTokenFile: `${STATE}/pair-token`, stateDir: STATE });
+		for (const line of EXPECTED) assert.match(contents, new RegExp(`^${line}$`, 'm'));
+		assert.doesNotMatch(contents, /=\/var\/lib\/privos\/|=\/run\/privos/);
+	});
+
+	it('update appends only the missing keys to an old env file and keeps operator values', () => {
+		const old = ['NODE_ENV=production', `PRIVOS_STATE_DIR=${STATE}`, 'MCP_BROKER_ROOT=/srv/custom-broker', ''].join('\n');
+		const out = addMissingStateDirPaths(old);
+		assert.ok(out);
+		assert.ok(out.startsWith(old));
+		assert.match(out, /^MCP_BROKER_ROOT=\/srv\/custom-broker$/m);
+		assert.equal(out.match(/^MCP_BROKER_ROOT=/gm)?.length, 1);
+		for (const line of EXPECTED.filter((l) => !l.startsWith('MCP_BROKER_ROOT='))) assert.match(out, new RegExp(`^${line}$`, 'm'));
+	});
+
+	it('update leaves a complete env file untouched', () => {
+		const full = renderEnvFile({ hubUrl: 'https://hub.example.com', pairTokenFile: `${STATE}/pair-token`, stateDir: STATE });
+		assert.equal(addMissingStateDirPaths(full), undefined);
+	});
+});
+
 describe('renderSystemdUnit', () => {
 	const unit = renderSystemdUnit({
 		execPath: '/usr/bin/node',
@@ -319,10 +353,17 @@ describe('provenanceCheckPassed', () => {
 	});
 });
 
+describe('resolveSbinCommand', () => {
+	it('prefers /usr/sbin, then /sbin, and falls back to the bare name (PATH lookup)', () => {
+		assert.equal(resolveSbinCommand('userdel', (p) => p === '/sbin/userdel'), '/sbin/userdel');
+		assert.equal(resolveSbinCommand('useradd', () => false), 'useradd');
+	});
+});
+
 describe('buildUseraddCommand', () => {
 	it('creates a system user with no home directory, in the docker group', () => {
-		const command = buildUseraddCommand();
-		assert.equal(command.cmd, 'useradd');
+		const command = buildUseraddCommand((p) => p === '/usr/sbin/useradd');
+		assert.equal(command.cmd, '/usr/sbin/useradd');
 		assert.ok(command.args.includes('--system'));
 		assert.ok(command.args.includes('--no-create-home'));
 		assert.ok(command.args.includes('docker'));

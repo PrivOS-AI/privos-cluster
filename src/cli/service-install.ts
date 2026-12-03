@@ -191,6 +191,45 @@ export interface EnvFileOptions {
  * credential in the state dir (phase 3's `resolveClusterSecret()`), never
  * from config (wire-contracts.md (a) and (c)).
  */
+/**
+ * Host paths whose config default lives under `/var/lib/privos` or `/run/privos`
+ * (dirs a fleet node or the community compose stack provides). The service user
+ * of this systemd install cannot create those (EACCES at boot: no node identity
+ * in the pairing `hello`, `ensureReady` failing on `mkdir /run/privos`), so the
+ * installer points each one at the same name inside the state dir, the only dir
+ * the user owns (and the unit's `ReadWritePaths`). Kept here, not as a config
+ * default: the containerised community stack also runs in tunnel mode and
+ * relies on `/run/privos/mcp-broker` being the same path on host and container.
+ */
+export const STATE_DIR_PATH_KEYS = {
+	MCP_NODE_IDENTITY_KEY_PATH: 'node-identity.json',
+	MCP_BROKER_ROOT: 'mcp-broker',
+	MCP_BROKER_STATE_ROOT: 'mcp-broker-state',
+	AGENT_DESIRED_STATE_PATH: 'agent-desired-state.json',
+	PROXY_INGRESS_SIGNING_KEY_PATH: 'ingress-signing-key.json',
+} as const;
+
+function stateDirPathLines(stateDir: string): string[] {
+	return Object.entries(STATE_DIR_PATH_KEYS).map(([key, name]) => `${key}=${path.posix.join(stateDir, name)}`);
+}
+
+/**
+ * `update` converge step for env files written by an older installer: appends
+ * every `STATE_DIR_PATH_KEYS` entry the file does not set yet. Never changes or
+ * removes an existing line (an operator's own value wins). Returns `undefined`
+ * when nothing is missing.
+ */
+export function addMissingStateDirPaths(envContents: string): string | undefined {
+	const stateDir = /^PRIVOS_STATE_DIR=(.*)$/m.exec(envContents)?.[1]?.trim() || DEFAULT_STATE_DIR;
+	const missing = stateDirPathLines(stateDir).filter((line) => {
+		const key = line.slice(0, line.indexOf('='));
+		return !new RegExp(`^${key}=`, 'm').test(envContents);
+	});
+	if (missing.length === 0) return undefined;
+	const base = envContents.endsWith('\n') || envContents === '' ? envContents : `${envContents}\n`;
+	return `${base}${missing.join('\n')}\n`;
+}
+
 export function renderEnvFile(opts: EnvFileOptions): string {
 	return [
 		// A service installed by this CLI is a production deployment by definition.
@@ -203,6 +242,7 @@ export function renderEnvFile(opts: EnvFileOptions): string {
 		`PRIVOS_PAIR_TOKEN_FILE=${opts.pairTokenFile}`,
 		`PRIVOS_STATE_DIR=${opts.stateDir}`,
 		'CLUSTER_OPERATOR_ROUTES=off',
+		...stateDirPathLines(opts.stateDir),
 		'',
 	].join('\n');
 }
@@ -266,12 +306,22 @@ export function buildNpmRootGlobalCommand(): ShellCommand {
 	return { cmd: 'npm', args: ['root', '-g'] };
 }
 
-export function buildUseraddCommand(): ShellCommand {
-	return { cmd: 'useradd', args: ['--system', '--no-create-home', '--groups', DOCKER_GROUP, SERVICE_USER] };
+/**
+ * `useradd`/`userdel` live in /usr/sbin (or /sbin), which is often missing from
+ * PATH under `sudo npx` and non-login shells — `execFileSync('useradd')` then
+ * fails with a bare ENOENT. Resolve the absolute path first; fall back to the
+ * bare name only when neither exists (the caller then reports a clear error).
+ */
+export function resolveSbinCommand(name: string, exists: (p: string) => boolean = fs.existsSync): string {
+	return ['/usr/sbin', '/sbin'].map((dir) => path.join(dir, name)).find(exists) ?? name;
 }
 
-export function buildUserdelCommand(): ShellCommand {
-	return { cmd: 'userdel', args: [SERVICE_USER] };
+export function buildUseraddCommand(exists?: (p: string) => boolean): ShellCommand {
+	return { cmd: resolveSbinCommand('useradd', exists), args: ['--system', '--no-create-home', '--groups', DOCKER_GROUP, SERVICE_USER] };
+}
+
+export function buildUserdelCommand(exists?: (p: string) => boolean): ShellCommand {
+	return { cmd: resolveSbinCommand('userdel', exists), args: [SERVICE_USER] };
 }
 
 /** True when the registry reports at least one attestation for this exact version. */
@@ -475,9 +525,14 @@ export async function performInstall(opts: InstallOptions, exec: PrivilegedExecu
 	if (!alreadyInstalled) {
 		const userCheck = exec.run('id', ['-u', SERVICE_USER]);
 		if (userCheck.code !== 0) {
-			const { cmd, args } = buildUseraddCommand();
+			const { cmd, args } = buildUseraddCommand((p) => exec.fileExists(p));
 			const useradd = exec.run(cmd, args);
-			if (useradd.code !== 0) throw new CliExitError(1, `useradd ${SERVICE_USER} failed: ${useradd.stderr}`);
+			if (useradd.code !== 0) {
+				const hint = path.isAbsolute(cmd)
+					? ''
+					: ' (useradd not found in /usr/sbin, /sbin or PATH — re-run with PATH including /usr/sbin, e.g. `sudo env PATH="$PATH:/usr/sbin:/sbin" npx ...`)';
+				throw new CliExitError(1, `useradd ${SERVICE_USER} failed: ${useradd.stderr}${hint}`);
+			}
 		}
 	}
 
@@ -507,7 +562,11 @@ export async function performInstall(opts: InstallOptions, exec: PrivilegedExecu
 	return { alreadyInstalled };
 }
 
-/** Reinstalls the global package with the same provenance + --ignore-scripts rules and restarts; never touches env/state. */
+/**
+ * Reinstalls the global package with the same provenance + --ignore-scripts rules
+ * and restarts. Never touches state, and changes the env file only to append
+ * `STATE_DIR_PATH_KEYS` entries it does not set yet (existing lines are kept).
+ */
 export async function performUpdate(version: string, exec: PrivilegedExecutor = nodeExecutor): Promise<void> {
 	const pkgSpec = `${PACKAGE_NAME}@${version}`;
 	verifyProvenanceOrThrow(exec, pkgSpec);
@@ -522,6 +581,10 @@ export async function performUpdate(version: string, exec: PrivilegedExecutor = 
 	const stateDirMatch = /^ReadWritePaths=(.*)$/m.exec(existingUnit);
 	const envFile = envFileMatch?.[1] ?? ENV_FILE_PATH;
 	const stateDir = stateDirMatch?.[1] ?? DEFAULT_STATE_DIR;
+
+	const existingEnv = exec.readFile(envFile);
+	const convergedEnv = existingEnv === undefined ? undefined : addMissingStateDirPaths(existingEnv);
+	if (convergedEnv !== undefined) exec.writeFile(envFile, convergedEnv, 0o600);
 
 	const unitContents = renderSystemdUnit({ execPath: process.execPath, serverScript, envFile, stateDir });
 	if (unitContents !== existingUnit) {
@@ -545,6 +608,6 @@ export async function performUninstall(args: UninstallArgs, exec: PrivilegedExec
 	const stateDir = /^PRIVOS_STATE_DIR=(.*)$/m.exec(exec.readFile(ENV_FILE_PATH) ?? '')?.[1] ?? DEFAULT_STATE_DIR;
 	exec.unlink(ENV_FILE_PATH);
 	exec.rm(stateDir);
-	const { cmd, args: userdelArgs } = buildUserdelCommand();
+	const { cmd, args: userdelArgs } = buildUserdelCommand((p) => exec.fileExists(p));
 	exec.run(cmd, userdelArgs);
 }

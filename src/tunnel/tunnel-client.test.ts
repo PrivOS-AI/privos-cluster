@@ -40,6 +40,24 @@ class FakeSocket extends EventEmitter implements TunnelSocket {
 		this.emit('close', code ?? 1000, Buffer.from(reason ?? ''));
 	}
 
+	pings = 0;
+	/** When false, this fake models a half-open peer: pings vanish and nothing ever comes back. */
+	answersPing = true;
+	terminated = false;
+
+	ping(): void {
+		this.pings++;
+		if (this.answersPing) this.emit('pong');
+	}
+
+	terminate(): void {
+		if (this.closedWith) return;
+		this.terminated = true;
+		this.closedWith = { code: 1006 };
+		this.readyState = 3;
+		this.emit('close', 1006, Buffer.from(''));
+	}
+
 	lastFrame(): Record<string, unknown> {
 		const last = this.sent.at(-1);
 		if (typeof last !== 'string') throw new Error('last sent message was not a text frame');
@@ -478,6 +496,48 @@ describe('ping/pong liveness', () => {
 		const socket = await openFirst();
 		socket.emit('message', JSON.stringify({ t: 'ping', at: 1757600000000 }), false);
 		assert.deepEqual(socket.lastFrame(), { t: 'pong', at: 1757600000000 });
+		client.stop();
+	});
+});
+
+describe('client heartbeat deadline', () => {
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	test('terminates a half-open socket (no pong, no frame) after 2 missed beats and reconnects', async () => {
+		const { client, sockets } = makeHarness({ heartbeatIntervalMs: 20, random: () => 0 });
+		client.start();
+		await flush();
+		sockets[0].answersPing = false;
+		sockets[0].emit('open');
+		await sleep(150);
+		assert.ok(sockets[0].pings >= 1, 'the client pinged the silent hub');
+		assert.equal(sockets[0].terminated, true);
+		assert.equal(sockets.length, 2, 'a new socket was dialed after the dead one');
+		client.stop();
+	});
+
+	test('keeps a socket whose hub answers pings, even with no app frames', async () => {
+		const { client, sockets } = makeHarness({ heartbeatIntervalMs: 20 });
+		client.start();
+		await flush();
+		sockets[0].emit('open');
+		await sleep(150);
+		assert.ok(sockets[0].pings >= 3);
+		assert.equal(sockets[0].terminated, false);
+		assert.equal(sockets.length, 1);
+		client.stop();
+	});
+
+	test('app frames alone (the hub ping frame) also count as liveness', async () => {
+		const { client, sockets } = makeHarness({ heartbeatIntervalMs: 20 });
+		client.start();
+		await flush();
+		sockets[0].answersPing = false;
+		sockets[0].emit('open');
+		const feeder = setInterval(() => sockets[0].emit('message', JSON.stringify({ t: 'ping', at: Date.now() }), false), 10);
+		await sleep(150);
+		clearInterval(feeder);
+		assert.equal(sockets[0].terminated, false);
 		client.stop();
 	});
 });
