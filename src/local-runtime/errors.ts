@@ -63,3 +63,10 @@ export class ArtifactStagingRefused extends DriverError {
 		super('LOCAL_ARTIFACT_STAGING_REFUSED', message, 422);
 	}
 }
+
+/** The operation needs an ACTIVE runtime (e.g. delivering the installation-bot credential to a never-activated candidate). */
+export class RuntimeNotActive extends DriverError {
+	constructor() {
+		super('LOCAL_RUNTIME_NOT_ACTIVE', 'The local runtime is not ACTIVE.', 409);
+	}
+}

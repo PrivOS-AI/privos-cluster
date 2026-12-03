@@ -276,6 +276,25 @@ const localRuntimeHandler: FastifyPluginAsync = async (fastify) => {
 			},
 		);
 
+		// Installation-bot credential delivery: the local-runtime analogue of the
+		// managed reconfigure. The body carries the secret; it is never logged and
+		// the reply is a secret-free receipt.
+		scoped.put<{ Params: { runtimeId: string }; Body: unknown }>(
+			'/api/v1/v3/runtimes/:runtimeId/agent-bot-credential',
+			{ preHandler: scoped.authenticate },
+			async (req, reply) => {
+				const body = req.body as Record<string, unknown> | null;
+				if (!body || typeof body !== 'object' || body.runtime_id !== req.params.runtimeId) {
+					return reply.status(422).send({ error: { code: 'ENSURE_READY_INVALID', message: 'runtimeId path parameter does not match the request body' } });
+				}
+				try {
+					return reply.send(await getRuntimeService().setAgentBotCredential(body));
+				} catch (err) {
+					return sendError(reply, err);
+				}
+			},
+		);
+
 		// Artifact erasure, the destructive half of the local-artifact lifecycle.
 		// Separate from runtime REMOVE on purpose: one artifact can back several
 		// generations, so it is erased only when its own resource is purged. Goes

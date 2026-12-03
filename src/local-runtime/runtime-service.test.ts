@@ -1,5 +1,6 @@
 import { AffinityConflict } from './errors.js';
 import assert from 'node:assert/strict';
+import { RUNTIME_V3_TRUST_ENV_KEY } from './dispatch-trust-env.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,7 +39,7 @@ const instantReadiness: ReadinessProbe = { waitReady: async () => {} };
 interface FakeContainer {
 	Id: string;
 	Image: string;
-	Config: { Image: string; Labels: Record<string, string>; User?: string };
+	Config: { Image: string; Labels: Record<string, string>; User?: string; Env?: string[] };
 	HostConfig: any;
 	NetworkSettings: { Networks: Record<string, { IPAddress: string }> };
 	Mounts: any[];
@@ -76,7 +77,7 @@ class FakeDockerode {
 		const record: FakeContainer = {
 			Id: id,
 			Image: spec.Image,
-			Config: { Image: spec.Image, Labels: spec.Labels, User: spec.User },
+			Config: { Image: spec.Image, Labels: spec.Labels, User: spec.User, Env: spec.Env },
 			HostConfig: spec.HostConfig,
 			NetworkSettings: { Networks: { [spec.HostConfig.NetworkMode]: { IPAddress: '10.99.0.5' } } },
 			Mounts: mounts,
@@ -739,4 +740,77 @@ test('removeArtifact leaves an activated runtime alone — the Hub knows it and 
 
 	assert.equal(dockerode.containers.size, 1);
 	assert.equal(ledger.getByRuntimeId(ready.runtime_id)?.state, 'ACTIVE');
+});
+
+async function activateFresh(fixture: Awaited<ReturnType<typeof setup>>) {
+	const request = baseEnsureReadyRequest({}, fixture.staged.digest);
+	const ready = await fixture.service.ensureReady(request);
+	const { state: _state, endpoint: _endpoint, supervisor: _supervisor, ready_at: _readyAt, driver_evidence_hash: _hash, ...affinity } = ready as any;
+	await fixture.service.activate({
+		...affinity,
+		protocol_version: 3,
+		operation: 'ACTIVATE',
+		ensure_ready_request_hash: canonicalHash(request),
+		runtime_resource_inventory_hash: 'D'.repeat(43),
+		runtime_approval_receipt_hash: 'E'.repeat(43),
+		runtime_authorization_epoch: 1,
+	});
+	return { request, ready };
+}
+
+const BOT_TOKEN = 'bot-token-value-0123456789abcdef';
+
+test('agent-bot credential: an ACTIVE runtime is recreated with the two reserved env keys and returns a secret-free receipt', async () => {
+	const fixture = await setup();
+	const { ready } = await activateFresh(fixture);
+	const before = fixture.dockerode.containers.get(ready.runtime_id)!;
+	assert.ok(!(before.Config.Env ?? []).some((e) => e.startsWith('PRIVOS_AGENT_BOT_')));
+
+	const receipt = await fixture.service.setAgentBotCredential({
+		runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: BOT_TOKEN, delivery_version: 3,
+	});
+	assert.deepEqual(Object.keys(receipt).sort(), ['applied_at', 'delivery_version', 'runtime_id']);
+	assert.equal(receipt.delivery_version, 3);
+	assert.ok(!JSON.stringify(receipt).includes(BOT_TOKEN));
+
+	const after = fixture.dockerode.containers.get(ready.runtime_id)!;
+	assert.notEqual(after.Id, before.Id, 'the container was recreated');
+	assert.equal(after.State.Running, true);
+	assert.ok(after.Config.Env!.includes(`PRIVOS_AGENT_BOT_CREDENTIAL=${BOT_TOKEN}`));
+	assert.ok(after.Config.Env!.includes('PRIVOS_AGENT_BOT_USER_ID=botUser123'));
+	assert.ok(after.Config.Env!.some((e) => e.startsWith(`${RUNTIME_V3_TRUST_ENV_KEY}=`)), 'trust env kept');
+	assert.equal(after.Config.Labels['privos.local-runtime.authorization-phase'], 'ACTIVE');
+	assert.equal(fixture.ledger.getByRuntimeId(ready.runtime_id)!.containerId, after.Id);
+
+	const credentialDir = path.join(fixture.stateDir, 'local-runtime', 'agent-bot-credentials');
+	const [file] = fs.readdirSync(credentialDir);
+	assert.equal(fs.statSync(path.join(credentialDir, file!)).mode & 0o777, 0o600);
+});
+
+test('agent-bot credential: refused for a runtime that is not ACTIVE, and for a malformed body', async () => {
+	const fixture = await setup();
+	const ready = await fixture.service.ensureReady(baseEnsureReadyRequest({}, fixture.staged.digest));
+	await assert.rejects(
+		fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: BOT_TOKEN, delivery_version: 1 }),
+		(err: any) => err.code === 'LOCAL_RUNTIME_NOT_ACTIVE' && err.status === 409,
+	);
+	await assert.rejects(
+		fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: 'has space in it 0123456789', delivery_version: 1 }),
+		(err: any) => err.code === 'ENSURE_READY_INVALID',
+	);
+	await assert.rejects(
+		fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: BOT_TOKEN, delivery_version: 1, extra: true }),
+		(err: any) => err.code === 'ENSURE_READY_INVALID',
+	);
+});
+
+test('agent-bot credential: REMOVE of the last runtime of the installation deletes the stored credential', async () => {
+	const fixture = await setup();
+	const { ready } = await activateFresh(fixture);
+	await fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: BOT_TOKEN, delivery_version: 1 });
+	const credentialDir = path.join(fixture.stateDir, 'local-runtime', 'agent-bot-credentials');
+	assert.equal(fs.readdirSync(credentialDir).length, 1);
+	const { state: _s, endpoint: _e, supervisor: _sv, ready_at: _r, driver_evidence_hash: _h, ...affinity } = ready as any;
+	await fixture.service.remove({ ...affinity, protocol_version: 3, operation: 'REMOVE' });
+	assert.equal(fs.readdirSync(credentialDir).length, 0);
 });

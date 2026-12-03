@@ -43,7 +43,8 @@ import {
 import type { ArtifactStore, StagedArtifactRecord } from './artifact-store.js';
 import { buildLocalRuntimeBinding, LOCAL_RUNTIME_BROKER_LABELS, type LocalRuntimeBrokerBinding, type LocalRuntimeBrokerContext } from './broker-binding.js';
 import { dispatchTrustEnv, sortedCanonical } from './dispatch-trust-env.js';
-import { AffinityConflict, ArtifactNotStaged, RuntimeNotFound, RuntimeUnavailable } from './errors.js';
+import { AgentBotCredentialStore, agentBotCredentialEnv, validateAgentBotCredentialRequest } from './agent-bot-credential.js';
+import { AffinityConflict, ArtifactNotStaged, RuntimeNotActive, RuntimeNotFound, RuntimeUnavailable } from './errors.js';
 import { RuntimeLedger, type RuntimeRecord } from './ledger.js';
 import type { McpBrokerManager } from '../services/mcp-broker.js';
 
@@ -170,6 +171,8 @@ function buildPolicy(
 	activation: ActivateRequest | null,
 	brokerMount: { source: string; target: string },
 	binding: LocalRuntimeBrokerBinding,
+	/** Extra `KEY=value` entries (the installation-bot credential); not part of the spec hash, never checked for drift. */
+	extraEnv: string[] = [],
 ): ContainerPolicy {
 	const runtimeId = computeRuntimeId(request);
 	const endpoint = endpointFor(runtimeId);
@@ -208,7 +211,7 @@ function buildPolicy(
 		Image: artifact.imageRef,
 		Hostname: runtimeId,
 		User: containerUser(artifact),
-		Env: dispatchTrustEnv(request, activation),
+		Env: [...dispatchTrustEnv(request, activation), ...extraEnv],
 		Labels: labels,
 		ExposedPorts: { [portKey]: {} },
 		HostConfig: {
@@ -328,6 +331,7 @@ export class RuntimeService {
 	private readonly readiness: ReadinessProbe;
 	private readonly logger: RuntimeServiceLogger;
 	private networkEnsured = false;
+	private readonly agentBots: AgentBotCredentialStore;
 	/** Memoizes a single in-flight `ensureNetwork()` reconcile so concurrent callers share it instead of each running their own inspect/remove/create sequence. Cleared on rejection so a later call retries. */
 	private ensureNetworkPromise: Promise<void> | undefined;
 
@@ -343,6 +347,7 @@ export class RuntimeService {
 	) {
 		this.readiness = readinessProbe ?? new TcpReadinessProbe();
 		this.logger = logger ?? noopLogger;
+		this.agentBots = new AgentBotCredentialStore(path.join(config.stateDir, 'local-runtime', 'agent-bot-credentials'));
 	}
 
 	private now(): number {
@@ -679,7 +684,10 @@ export class RuntimeService {
 			const activeBinding = buildLocalRuntimeBinding(
 				this.brokerContext(), request, artifact.digest, activation.runtime_id, activeReplicaId, '', activation,
 			);
-			const activePolicy = buildPolicy(request, artifact, this.config, activation, activeBrokerMount, activeBinding);
+			const activePolicy = buildPolicy(
+				request, artifact, this.config, activation, activeBrokerMount, activeBinding,
+				agentBotCredentialEnv(await this.agentBots.read(request.installation_id)),
+			);
 
 			// The preactivation and active-phase containers share one Docker name
 			// (`runtimeId` does not depend on activation), so a crash-retry of an
@@ -810,6 +818,49 @@ export class RuntimeService {
 		await this.broker.cleanup(record.replicaId);
 		if (record.activeReplicaId) await this.broker.cleanup(record.activeReplicaId);
 		this.ledger.deleteByRuntimeId(record.runtimeId);
+		// An upgrade removes the old runtime while the new one of the same
+		// installation stays: keep the credential until the last one is gone.
+		if (!this.ledger.listRecords().some((other) => other.installationId === record.installationId)) {
+			await this.agentBots.delete(record.installationId);
+		}
+	}
+
+	/**
+	 * Stores the installation-bot credential and recreates the ACTIVE container
+	 * with `PRIVOS_AGENT_BOT_CREDENTIAL` / `PRIVOS_AGENT_BOT_USER_ID` in its env
+	 * (the app reads them at boot, like a managed reconfigure restart). Returns a
+	 * secret-free receipt echoing the Hub's delivery version. A re-delivery of the
+	 * same version recreates again, which is harmless.
+	 */
+	async setAgentBotCredential(rawRequest: unknown): Promise<{ runtime_id: string; delivery_version: number; applied_at: number }> {
+		const delivery = validateAgentBotCredentialRequest(rawRequest);
+		if (!RUNTIME_ID_RE.test(delivery.runtime_id)) throw new RuntimeNotFound();
+		return this.ledger.withRuntimeLock(delivery.runtime_id, async () => {
+			const record = this.ledger.getByRuntimeId(delivery.runtime_id);
+			if (!record) throw new RuntimeNotFound();
+			if (record.state !== 'ACTIVE' || !record.activeReplicaId || !record.activationRequestJson) throw new RuntimeNotActive();
+			const request = validateEnsureReady(JSON.parse(record.requestJson));
+			const activation = validateActivate(JSON.parse(record.activationRequestJson));
+			const artifact = this.resolveStagedArtifact(request.artifact.digest);
+			const credential = { botUserId: delivery.bot_user_id, token: delivery.token };
+			await this.agentBots.write(request.installation_id, credential);
+
+			const binding = buildLocalRuntimeBinding(
+				this.brokerContext(), request, artifact.digest, record.runtimeId, record.activeReplicaId, '', activation,
+			);
+			const currentPolicy = buildPolicy(request, artifact, this.config, activation, this.brokerMountFor(record.activeReplicaId), binding);
+			await this.removeContainerVerified(record.runtimeId, currentPolicy, artifact);
+			// Fresh broker directory for the new container, as `activate` does for its swap.
+			await this.broker.cleanup(record.activeReplicaId);
+			const brokerMount = await this.broker.prepare(record.activeReplicaId);
+			const policy = buildPolicy(request, artifact, this.config, activation, brokerMount, binding, agentBotCredentialEnv(credential));
+			const containerId = await this.reconcileContainer(policy, artifact, async (dockerContainerId) => {
+				await this.broker.register({ ...binding, dockerContainerId });
+				this.ledger.recordBrokerRegistered(record.runtimeId, this.now());
+			});
+			this.ledger.recordContainer(record.runtimeId, record.requestHash, containerId, this.now());
+			return { runtime_id: record.runtimeId, delivery_version: delivery.delivery_version, applied_at: this.now() };
+		});
 	}
 
 	/**
