@@ -56,6 +56,17 @@ const WS_OPEN = 1;
 export const DEFAULT_CONCURRENCY_LIMIT = 8;
 export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_CAP_MS = 30_000;
+/**
+ * Client-side liveness deadline, mirroring the Hub's 20s ping / missed-2 rule
+ * (`PING_INTERVAL_MS`/`PING_MISSED_LIMIT` in the Hub's tunnel frames). The Hub
+ * already drops a silent cluster; without this the cluster never noticed a
+ * half-open socket (e.g. a connection dropped inside Cloudflare): it stayed
+ * "connected", got no frames, and never reconnected until a process restart.
+ */
+export const HEARTBEAT_INTERVAL_MS = 20_000;
+export const HEARTBEAT_MISSED_LIMIT = 2;
+/** Bounds a dial that never completes its upgrade (no `open`, no `close`). */
+export const HANDSHAKE_TIMEOUT_MS = 30_000;
 /** Hard ceiling on how long the first connect waits for the node identity load — a slow disk or a broken key file must never delay the tunnel's first connect attempt beyond this. */
 export const NODE_IDENTITY_LOAD_TIMEOUT_MS = 5000;
 /** Sentinel distinguishing "the timeout won the race" from any real resolved value, including `undefined`. */
@@ -103,8 +114,13 @@ export interface TunnelSocket {
 	on(event: 'message', listener: (data: Buffer | string, isBinary: boolean) => void): void;
 	on(event: 'close', listener: (code: number, reason: Buffer) => void): void;
 	on(event: 'error', listener: (err: Error) => void): void;
+	on(event: 'pong', listener: () => void): void;
 	send(data: string | Buffer): void;
 	close(code?: number, reason?: string): void;
+	/** WebSocket protocol ping; the Hub's `ws` server answers it with a `pong` automatically. */
+	ping?(): void;
+	/** Destroys the socket without a close handshake (a half-open peer never answers one); still emits `close`. */
+	terminate?(): void;
 	readonly readyState: number;
 }
 
@@ -157,6 +173,8 @@ export interface TunnelClientOptions {
 	loadNodeIdentity?: () => Promise<NodeIdentitySummary | undefined>;
 	/** Overrides `NODE_IDENTITY_LOAD_TIMEOUT_MS` — injectable only so a test can prove the timeout branch without a real 5s wait. */
 	nodeIdentityLoadTimeoutMs?: number;
+	/** Overrides `HEARTBEAT_INTERVAL_MS` — injectable only so a test can prove the dead-socket deadline quickly. */
+	heartbeatIntervalMs?: number;
 }
 
 interface StageSession {
@@ -175,7 +193,7 @@ function toWsUrl(hubUrl: string): string {
 }
 
 function defaultCreateSocket(url: string, headers: Record<string, string>): TunnelSocket {
-	return new WebSocket(url, { headers }) as unknown as TunnelSocket;
+	return new WebSocket(url, { headers, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }) as unknown as TunnelSocket;
 }
 
 function stagingDir(stateDir: string): string {
@@ -229,12 +247,16 @@ export class TunnelClient {
 		random: () => number;
 		loadNodeIdentity: () => Promise<NodeIdentitySummary | undefined>;
 		nodeIdentityLoadTimeoutMs: number;
+		heartbeatIntervalMs: number;
 	};
 
 	private socket: TunnelSocket | undefined;
 	private stopped = false;
 	private reconnectAttempt = 0;
 	private reconnectTimer: NodeJS.Timeout | undefined;
+	private heartbeatTimer: NodeJS.Timeout | undefined;
+	/** Last time the current socket delivered any frame or a protocol `pong`. */
+	private lastRxAt = 0;
 	private inFlight = 0;
 	private pendingChunk: ReqChunkFrame | undefined;
 	private readonly stageSessions = new Map<string, StageSession>();
@@ -268,6 +290,7 @@ export class TunnelClient {
 			random: options.random ?? Math.random,
 			loadNodeIdentity: options.loadNodeIdentity ?? (async () => undefined),
 			nodeIdentityLoadTimeoutMs: options.nodeIdentityLoadTimeoutMs ?? NODE_IDENTITY_LOAD_TIMEOUT_MS,
+			heartbeatIntervalMs: options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS,
 		};
 	}
 
@@ -336,6 +359,7 @@ export class TunnelClient {
 		if (this.stopped) return;
 		this.stopped = true;
 		if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+		this.stopHeartbeat();
 		this.cleanupAllStageSessions();
 		this.socket?.close(1000, 'shutdown');
 		this.socket = undefined;
@@ -428,10 +452,18 @@ export class TunnelClient {
 				clusterCapabilities: this.options.clusterCapabilities,
 				...(this.cachedNodeIdentity ? { nodeIdentity: this.cachedNodeIdentity } : {}),
 			});
+			this.startHeartbeat(socket);
 		});
-		socket.on('message', (data, isBinary) => this.handleMessage(data, isBinary));
+		socket.on('message', (data, isBinary) => {
+			this.lastRxAt = Date.now();
+			this.handleMessage(data, isBinary);
+		});
+		socket.on('pong', () => {
+			this.lastRxAt = Date.now();
+		});
 		socket.on('close', (code, reason) => {
 			this.options.fastify.log.info({ code, reason: reason?.toString() }, 'tunnel: disconnected');
+			this.stopHeartbeat();
 			this.cleanupAllStageSessions();
 			this.socket = undefined;
 			const hasPairToken = Boolean(readStateFile(this.options.stateDir, PAIR_TOKEN_FILENAME)?.trim());
@@ -447,6 +479,48 @@ export class TunnelClient {
 		socket.on('error', (err) => {
 			this.options.fastify.log.warn({ err }, 'tunnel: socket error');
 		});
+	}
+
+	/**
+	 * Every interval: if the socket has delivered nothing (no frame, no pong)
+	 * for more than `HEARTBEAT_MISSED_LIMIT` intervals, terminate it — the
+	 * `close` handler then reconnects with the usual backoff. Otherwise send a
+	 * protocol ping so an idle-but-healthy link always produces a `pong`.
+	 */
+	private startHeartbeat(socket: TunnelSocket): void {
+		this.stopHeartbeat();
+		const intervalMs = this.options.heartbeatIntervalMs;
+		const deadlineMs = intervalMs * HEARTBEAT_MISSED_LIMIT;
+		this.lastRxAt = Date.now();
+		this.heartbeatTimer = setInterval(() => {
+			if (this.socket !== socket) {
+				this.stopHeartbeat();
+				return;
+			}
+			const silentMs = Date.now() - this.lastRxAt;
+			if (silentMs > deadlineMs) {
+				this.options.fastify.log.warn({ silentMs, deadlineMs }, 'tunnel: no frame or pong from the hub, terminating the dead socket');
+				this.stopHeartbeat();
+				try {
+					if (socket.terminate) socket.terminate();
+					else socket.close(4000, 'heartbeat_timeout');
+				} catch (err) {
+					this.options.fastify.log.warn({ err }, 'tunnel: failed to terminate the dead socket');
+				}
+				return;
+			}
+			try {
+				socket.ping?.();
+			} catch {
+				/* a failed send surfaces through the socket's own error/close events */
+			}
+		}, intervalMs);
+		this.heartbeatTimer.unref?.();
+	}
+
+	private stopHeartbeat(): void {
+		if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+		this.heartbeatTimer = undefined;
 	}
 
 	private scheduleReconnect(): void {

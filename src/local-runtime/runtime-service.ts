@@ -43,7 +43,8 @@ import {
 import type { ArtifactStore, StagedArtifactRecord } from './artifact-store.js';
 import { buildLocalRuntimeBinding, LOCAL_RUNTIME_BROKER_LABELS, type LocalRuntimeBrokerBinding, type LocalRuntimeBrokerContext } from './broker-binding.js';
 import { dispatchTrustEnv, sortedCanonical } from './dispatch-trust-env.js';
-import { AffinityConflict, ArtifactNotStaged, RuntimeNotFound, RuntimeUnavailable } from './errors.js';
+import { AgentBotCredentialStore, agentBotCredentialEnv, validateAgentBotCredentialRequest } from './agent-bot-credential.js';
+import { AffinityConflict, AgentBotCredentialStale, ArtifactNotStaged, RuntimeNotActive, RuntimeNotFound, RuntimeUnavailable } from './errors.js';
 import { RuntimeLedger, type RuntimeRecord } from './ledger.js';
 import type { McpBrokerManager } from '../services/mcp-broker.js';
 
@@ -170,6 +171,8 @@ function buildPolicy(
 	activation: ActivateRequest | null,
 	brokerMount: { source: string; target: string },
 	binding: LocalRuntimeBrokerBinding,
+	/** Extra `KEY=value` entries (the installation-bot credential); not part of the spec hash, never checked for drift. */
+	extraEnv: string[] = [],
 ): ContainerPolicy {
 	const runtimeId = computeRuntimeId(request);
 	const endpoint = endpointFor(runtimeId);
@@ -208,7 +211,7 @@ function buildPolicy(
 		Image: artifact.imageRef,
 		Hostname: runtimeId,
 		User: containerUser(artifact),
-		Env: dispatchTrustEnv(request, activation),
+		Env: [...dispatchTrustEnv(request, activation), ...extraEnv],
 		Labels: labels,
 		ExposedPorts: { [portKey]: {} },
 		HostConfig: {
@@ -328,6 +331,7 @@ export class RuntimeService {
 	private readonly readiness: ReadinessProbe;
 	private readonly logger: RuntimeServiceLogger;
 	private networkEnsured = false;
+	private readonly agentBots: AgentBotCredentialStore;
 	/** Memoizes a single in-flight `ensureNetwork()` reconcile so concurrent callers share it instead of each running their own inspect/remove/create sequence. Cleared on rejection so a later call retries. */
 	private ensureNetworkPromise: Promise<void> | undefined;
 
@@ -343,6 +347,7 @@ export class RuntimeService {
 	) {
 		this.readiness = readinessProbe ?? new TcpReadinessProbe();
 		this.logger = logger ?? noopLogger;
+		this.agentBots = new AgentBotCredentialStore(path.join(config.stateDir, 'local-runtime', 'agent-bot-credentials'));
 	}
 
 	private now(): number {
@@ -679,7 +684,10 @@ export class RuntimeService {
 			const activeBinding = buildLocalRuntimeBinding(
 				this.brokerContext(), request, artifact.digest, activation.runtime_id, activeReplicaId, '', activation,
 			);
-			const activePolicy = buildPolicy(request, artifact, this.config, activation, activeBrokerMount, activeBinding);
+			const activePolicy = buildPolicy(
+				request, artifact, this.config, activation, activeBrokerMount, activeBinding,
+				agentBotCredentialEnv(await this.agentBots.read(request.installation_id)),
+			);
 
 			// The preactivation and active-phase containers share one Docker name
 			// (`runtimeId` does not depend on activation), so a crash-retry of an
@@ -810,7 +818,76 @@ export class RuntimeService {
 		await this.broker.cleanup(record.replicaId);
 		if (record.activeReplicaId) await this.broker.cleanup(record.activeReplicaId);
 		this.ledger.deleteByRuntimeId(record.runtimeId);
+		// An upgrade removes the old runtime while the new one of the same
+		// installation stays: keep the credential until the last one is gone.
+		if (!this.ledger.listRecords().some((other) => other.installationId === record.installationId)) {
+			await this.agentBots.delete(record.installationId);
+		}
 	}
+
+	/**
+	 * Stores the installation-bot credential and recreates the ACTIVE container
+	 * with `PRIVOS_AGENT_BOT_CREDENTIAL` / `PRIVOS_AGENT_BOT_USER_ID` in its env
+	 * (the app reads them at boot, like a managed reconfigure restart). Returns a
+	 * secret-free receipt echoing the Hub's delivery version. A version lower than
+	 * the stored one is refused (a late redelivery must not restore a revoked
+	 * token); the same version recreates again, which is harmless. If the new
+	 * container cannot be brought up, the previous one is restored before the
+	 * error is returned, so a failed delivery never leaves the app down.
+	 */
+	async setAgentBotCredential(rawRequest: unknown): Promise<{ runtime_id: string; delivery_version: number; applied_at: number }> {
+		const delivery = validateAgentBotCredentialRequest(rawRequest);
+		if (!RUNTIME_ID_RE.test(delivery.runtime_id)) throw new RuntimeNotFound();
+		return this.ledger.withRuntimeLock(delivery.runtime_id, async () => {
+			const record = this.ledger.getByRuntimeId(delivery.runtime_id);
+			if (!record) throw new RuntimeNotFound();
+			if (record.state !== 'ACTIVE' || !record.activeReplicaId || !record.activationRequestJson) throw new RuntimeNotActive();
+			const request = validateEnsureReady(JSON.parse(record.requestJson));
+			const activation = validateActivate(JSON.parse(record.activationRequestJson));
+			const artifact = this.resolveStagedArtifact(request.artifact.digest);
+			const previous = await this.agentBots.read(request.installation_id);
+			if ((previous?.deliveryVersion ?? 0) > delivery.delivery_version) throw new AgentBotCredentialStale();
+			const credential = { botUserId: delivery.bot_user_id, token: delivery.token, deliveryVersion: delivery.delivery_version };
+
+			const binding = buildLocalRuntimeBinding(
+				this.brokerContext(), request, artifact.digest, record.runtimeId, record.activeReplicaId, '', activation,
+			);
+			const currentPolicy = buildPolicy(request, artifact, this.config, activation, this.brokerMountFor(record.activeReplicaId), binding);
+			await this.removeContainerVerified(record.runtimeId, currentPolicy, artifact);
+			try {
+				await this.recreateActiveContainer(record, request, activation, artifact, agentBotCredentialEnv(credential));
+			} catch (err) {
+				await this.removeContainerVerified(record.runtimeId, currentPolicy, artifact).catch(() => {});
+				await this.recreateActiveContainer(record, request, activation, artifact, agentBotCredentialEnv(previous)).catch((restoreErr) =>
+					this.logger.warn({ runtimeId: record.runtimeId, err: restoreErr }, 'local runtime restore after a failed credential delivery failed'),
+				);
+				throw err;
+			}
+			await this.agentBots.write(request.installation_id, credential);
+			return { runtime_id: record.runtimeId, delivery_version: delivery.delivery_version, applied_at: this.now() };
+		});
+	}
+
+	/** (Re)creates and starts the ACTIVE container of a recorded runtime with a fresh broker directory. Caller holds the runtime lock and has removed any old container. */
+	private async recreateActiveContainer(
+		record: RuntimeRecord,
+		request: EnsureReadyRequest,
+		activation: ActivateRequest,
+		artifact: StagedArtifactRecord,
+		extraEnv: string[],
+	): Promise<void> {
+		const replicaId = record.activeReplicaId as string;
+		const binding = buildLocalRuntimeBinding(this.brokerContext(), request, artifact.digest, record.runtimeId, replicaId, '', activation);
+		await this.broker.cleanup(replicaId);
+		const brokerMount = await this.broker.prepare(replicaId);
+		const policy = buildPolicy(request, artifact, this.config, activation, brokerMount, binding, extraEnv);
+		const containerId = await this.reconcileContainer(policy, artifact, async (dockerContainerId) => {
+			await this.broker.register({ ...binding, dockerContainerId });
+			this.ledger.recordBrokerRegistered(record.runtimeId, this.now());
+		});
+		this.ledger.recordContainer(record.runtimeId, record.requestHash, containerId, this.now());
+	}
+
 
 	/**
 	 * Erases a staged artifact (`DELETE /v3/local-artifacts/:digest`). A runtime
@@ -891,9 +968,19 @@ export class RuntimeService {
 			await this.broker.register(binding);
 		}
 		this.ledger.recordBrokerRegistered(record.runtimeId, this.now());
-		await this.docker.getContainer(record.containerId).restart().catch((err: any) => {
-			if (err?.statusCode !== 404) throw new RuntimeUnavailable(`failed to restart the local runtime container after rebind: ${err?.message ?? String(err)}`);
-		});
+		const missing = await this.docker.getContainer(record.containerId).restart().then(
+			() => false,
+			(err: any) => {
+				if (err?.statusCode !== 404) throw new RuntimeUnavailable(`failed to restart the local runtime container after rebind: ${err?.message ?? String(err)}`);
+				return true;
+			},
+		);
+		// The container is gone (removed by hand, or a crash between a credential
+		// delivery's remove and create): rebuild it from the ledger instead of
+		// counting a runtime with no container as rebound.
+		if (missing) {
+			await this.recreateActiveContainer(record, request, activation, artifact, agentBotCredentialEnv(await this.agentBots.read(request.installation_id)));
+		}
 	}
 
 	private async sweepOrphanBrokerDirectories(): Promise<void> {
