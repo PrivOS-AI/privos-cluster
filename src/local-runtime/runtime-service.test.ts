@@ -122,6 +122,10 @@ class FakeDockerode {
 		return undefined;
 	}
 
+	async listContainers(): Promise<Array<{ Labels: Record<string, string> }>> {
+		return [...this.containers.values()].map((record) => ({ Labels: record.Config.Labels ?? {} }));
+	}
+
 	getContainer(idOrName: string) {
 		return {
 			inspect: async () => {
@@ -136,6 +140,11 @@ class FakeDockerode {
 			stop: async () => {
 				const found = this.findByIdOrName(idOrName);
 				if (found) found[1].State.Running = false;
+			},
+			restart: async () => {
+				const found = this.findByIdOrName(idOrName);
+				if (!found) { const err: any = new Error('not found'); err.statusCode = 404; throw err; }
+				found[1].State.Running = true;
 			},
 			remove: async () => {
 				const found = this.findByIdOrName(idOrName);
@@ -813,4 +822,53 @@ test('agent-bot credential: REMOVE of the last runtime of the installation delet
 	const { state: _s, endpoint: _e, supervisor: _sv, ready_at: _r, driver_evidence_hash: _h, ...affinity } = ready as any;
 	await fixture.service.remove({ ...affinity, protocol_version: 3, operation: 'REMOVE' });
 	assert.equal(fs.readdirSync(credentialDir).length, 0);
+});
+
+test('agent-bot credential: a delivery older than the applied one is refused and changes nothing', async () => {
+	const fixture = await setup();
+	const { ready } = await activateFresh(fixture);
+	await fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: BOT_TOKEN, delivery_version: 5 });
+	const before = fixture.dockerode.containers.get(ready.runtime_id)!;
+	await assert.rejects(
+		fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: 'older-token-value-0123456789', delivery_version: 4 }),
+		(err: any) => err.code === 'LOCAL_AGENT_BOT_CREDENTIAL_STALE' && err.status === 409,
+	);
+	assert.equal(fixture.dockerode.containers.get(ready.runtime_id)!.Id, before.Id);
+	assert.ok(before.Config.Env!.includes(`PRIVOS_AGENT_BOT_CREDENTIAL=${BOT_TOKEN}`));
+});
+
+test('agent-bot credential: when the new container cannot be created, the previous one is restored and the error is returned', async () => {
+	const fixture = await setup();
+	const { ready } = await activateFresh(fixture);
+	const realCreate = fixture.dockerode.createContainer.bind(fixture.dockerode);
+	let failNext = true;
+	fixture.dockerode.createContainer = async (spec: any) => {
+		if (failNext) {
+			failNext = false;
+			throw new Error('docker create failed');
+		}
+		return realCreate(spec);
+	};
+	await assert.rejects(
+		fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: BOT_TOKEN, delivery_version: 1 }),
+		/docker create failed/,
+	);
+	const restored = fixture.dockerode.containers.get(ready.runtime_id)!;
+	assert.equal(restored.State.Running, true);
+	assert.ok(!(restored.Config.Env ?? []).some((e) => e.startsWith('PRIVOS_AGENT_BOT_')));
+	assert.equal(fixture.ledger.getByRuntimeId(ready.runtime_id)!.containerId, restored.Id);
+	assert.equal(fs.existsSync(path.join(fixture.stateDir, 'local-runtime', 'agent-bot-credentials')), false, 'nothing stored for a failed delivery');
+});
+
+test('startup rebind rebuilds a missing ACTIVE container with the stored credential instead of counting it as rebound', async () => {
+	const fixture = await setup();
+	const { ready } = await activateFresh(fixture);
+	await fixture.service.setAgentBotCredential({ runtime_id: ready.runtime_id, bot_user_id: 'botUser123', token: BOT_TOKEN, delivery_version: 1 });
+	fixture.dockerode.containers.delete(ready.runtime_id);
+	const result = await fixture.service.rebindActiveRuntimes();
+	assert.deepEqual(result, { rebound: 1, failed: 0 });
+	const rebuilt = fixture.dockerode.containers.get(ready.runtime_id)!;
+	assert.equal(rebuilt.State.Running, true);
+	assert.ok(rebuilt.Config.Env!.includes(`PRIVOS_AGENT_BOT_CREDENTIAL=${BOT_TOKEN}`));
+	assert.equal(fixture.ledger.getByRuntimeId(ready.runtime_id)!.containerId, rebuilt.Id);
 });

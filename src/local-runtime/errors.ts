@@ -70,3 +70,10 @@ export class RuntimeNotActive extends DriverError {
 		super('LOCAL_RUNTIME_NOT_ACTIVE', 'The local runtime is not ACTIVE.', 409);
 	}
 }
+
+/** A credential delivery older than the one the driver already applied (e.g. a late redelivery). */
+export class AgentBotCredentialStale extends DriverError {
+	constructor() {
+		super('LOCAL_AGENT_BOT_CREDENTIAL_STALE', 'A newer agent-bot credential delivery was already applied.', 409);
+	}
+}

@@ -33,6 +33,8 @@ export interface AgentBotCredentialRequest {
 export interface AgentBotCredential {
 	botUserId: string;
 	token: string;
+	/** The Hub's delivery version that wrote this pair; a lower one is refused as stale. */
+	deliveryVersion?: number;
 }
 
 const REQUEST_KEYS = ['bot_user_id', 'delivery_version', 'runtime_id', 'token'];
@@ -68,7 +70,12 @@ export class AgentBotCredentialStore {
 	async read(installationId: string): Promise<AgentBotCredential | null> {
 		try {
 			const parsed = JSON.parse(await fs.readFile(this.fileFor(installationId), 'utf8')) as Partial<AgentBotCredential>;
-			return typeof parsed.botUserId === 'string' && typeof parsed.token === 'string' ? { botUserId: parsed.botUserId, token: parsed.token } : null;
+			if (typeof parsed.botUserId !== 'string' || typeof parsed.token !== 'string') return null;
+			return {
+				botUserId: parsed.botUserId,
+				token: parsed.token,
+				...(Number.isSafeInteger(parsed.deliveryVersion) ? { deliveryVersion: parsed.deliveryVersion } : {}),
+			};
 		} catch (err: any) {
 			if (err?.code === 'ENOENT') return null;
 			throw err;
@@ -77,7 +84,7 @@ export class AgentBotCredentialStore {
 
 	async write(installationId: string, credential: AgentBotCredential): Promise<void> {
 		await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
-		await writeFileAtomic(this.fileFor(installationId), JSON.stringify({ botUserId: credential.botUserId, token: credential.token }));
+		await writeFileAtomic(this.fileFor(installationId), JSON.stringify(credential));
 	}
 
 	async delete(installationId: string): Promise<void> {
