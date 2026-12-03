@@ -83,8 +83,9 @@ npx @privos_ai/app-cluster run \
   --hub-url https://hub.example.com \
   --pair-token-file /path/to/pair-token
 
-# Reinstall the global package and restart the service (never rewrites env/state)
-sudo privos-app-cluster update
+# Move to another version: run `update` from that version's package (it installs
+# its own version), then restart. Never touches state; only appends missing env keys.
+sudo npx -y @privos_ai/app-cluster@<version> update
 
 # Stop and remove the service (env file and state dir survive by default)
 sudo privos-app-cluster uninstall
@@ -103,10 +104,25 @@ installing, always runs the global install with `--ignore-scripts`, and is
 idempotent — re-running it with the same arguments converges without
 re-pairing. It creates a dedicated `privos-app-cluster` system user (no home
 directory) and writes `/etc/privos-app-cluster/app-cluster.env` at `0600`
-containing only `PRIVOS_HUB_URL`, `PRIVOS_PAIR_TOKEN_FILE`,
-`PRIVOS_STATE_DIR`, and `CLUSTER_OPERATOR_ROUTES=off` — it never sets `HOST`,
+containing `NODE_ENV=production`, `PRIVOS_HUB_URL`, `PRIVOS_PAIR_TOKEN_FILE`,
+`PRIVOS_STATE_DIR`, `CLUSTER_OPERATOR_ROUTES=off` and the state-dir paths below — it never sets `HOST`,
 `PORT`, or `JWT_SECRET`. The pair token itself lives in its own `0600` file
 inside the state dir, read once and deleted after redemption.
+
+The env file also points every host path the service writes into the state
+dir, the only dir the service user owns: `MCP_NODE_IDENTITY_KEY_PATH`,
+`MCP_BROKER_ROOT`, `MCP_BROKER_STATE_ROOT`, `AGENT_DESIRED_STATE_PATH`,
+`PROXY_INGRESS_SIGNING_KEY_PATH` (`node-identity.json`, `mcp-broker/`,
+`mcp-broker-state/`, `agent-desired-state.json`, `ingress-signing-key.json`).
+Their config defaults stay `/var/lib/privos/...` and `/run/privos/...` for fleet
+nodes and the community compose stack. `update` appends any of these keys an
+older env file lacks and never changes an existing line.
+`useradd`/`userdel` are run from `/usr/sbin` or `/sbin` by absolute path, so a
+`sudo npx` whose PATH lacks `/usr/sbin` still works.
+
+The tunnel client watches its own link: it sends a WebSocket ping every 20 s
+and, after two silent intervals (no frame, no pong), terminates the socket and
+reconnects with the usual backoff, so a half-open connection heals by itself.
 
 **`docker.sock` is host-root-equivalent.** The service user is added to the
 `docker` group so it can manage containers — that group membership is
