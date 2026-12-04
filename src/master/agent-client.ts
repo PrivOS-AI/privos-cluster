@@ -22,6 +22,11 @@ export interface AgentResponse {
 export const FLEET_SCOPED_WORKSPACE_ID = '__fleet__';
 
 export const DEFAULT_AGENT_TIMEOUT_MS = 30_000;
+/**
+ * A tool-call dispatch: the agent gives the app `APP_DISPATCH_TIMEOUT_MS` (60 s), so the master waits a little longer
+ * for the agent and an answer that arrives in time is never cut off. The Hub waits 65 s.
+ */
+export const DISPATCH_AGENT_TIMEOUT_MS = 62_000;
 
 export class AgentClient {
 	constructor(private readonly cipher: KeyCipher) {}

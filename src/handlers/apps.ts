@@ -35,6 +35,13 @@ import {
 import { verifyAgentDispatchAssertion, verifyAgentDispatchAssertionV3 } from '../services/mcp-dispatch.js';
 import { clusterMcpSafeReason, recordClusterMcpEvent } from '../services/mcp-observability.js';
 
+/**
+ * How long a tool call may run in the app before the agent gives up. Raised from 30 s so a slow but healthy write (an HRM
+ * approval queued behind the same employee's others) is not reported as failed while it still completes. The master
+ * waits 62 s for the agent and the Hub 65 s, so each layer waits longer than the one below it.
+ */
+export const APP_DISPATCH_TIMEOUT_MS = 60_000;
+
 interface ValidationCheck {
     id: string;
     label: string;
@@ -512,7 +519,7 @@ const appsHandler: FastifyPluginAsync = async (fastify) => {
 					...(dispatchAssertion ? { 'x-privos-dispatch-assertion': dispatchAssertion } : {}),
 				},
 				body: JSON.stringify(rpc),
-                signal: AbortSignal.timeout(30_000),
+                signal: AbortSignal.timeout(APP_DISPATCH_TIMEOUT_MS),
             });
 
             reply.code(upstream.status);
