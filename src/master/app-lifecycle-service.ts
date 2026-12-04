@@ -230,6 +230,7 @@ export class AppLifecycleService {
 		method: string,
 		suffix: string,
 		body?: unknown,
+		timeoutMs?: number,
 	): Promise<AgentResponse> {
 		const app = await this.load(workspaceId, appId);
 		const replica = app.replicas[0];
@@ -241,6 +242,7 @@ export class AppLifecycleService {
 			method,
 			`/api/v1/apps/${replica.containerId}${suffix}`,
 			body,
+			timeoutMs,
 		);
 	}
 

@@ -6,6 +6,7 @@ import { bearerFromHeader } from './workspace-auth.js';
 import type { DeploymentService } from './deployment-service.js';
 import type { AppLifecycleService } from './app-lifecycle-service.js';
 import type { MasterRepositories } from './repositories.js';
+import { DISPATCH_AGENT_TIMEOUT_MS } from './agent-client.js';
 import type { AgentClient, AgentResponse } from './agent-client.js';
 import type { McpSecurityVerifier } from './mcp-security.js';
 import { verifyMarketplaceReleaseAttestation } from './mcp-security.js';
@@ -349,10 +350,11 @@ export function hubFacingRoutes(deps: {
 					'POST',
 					`/api/v1/apps/${selected.replica.containerId}/dispatch`,
 					{ ...body.data, runtimeResourceInventoryHash: app.runtimeResourceInventoryHash },
+					DISPATCH_AGENT_TIMEOUT_MS,
 				));
 			}
 			if (app.kind !== 'mcp-v2') {
-				return sendAgent(reply, await deps.lifecycle.proxy(workspaceId(req), appId(req), 'POST', '/dispatch', req.body));
+				return sendAgent(reply, await deps.lifecycle.proxy(workspaceId(req), appId(req), 'POST', '/dispatch', req.body, DISPATCH_AGENT_TIMEOUT_MS));
 			}
 			if (!deps.mcpV2Enabled || !deps.mcpSecurity || app.state !== 'RUNNING' || !app.mcpInstallationId || !app.receiptHash || !app.grantEpoch) {
 				return reply.code(409).send({ error: 'mcp_app_not_dispatchable' });
@@ -394,6 +396,7 @@ export function hubFacingRoutes(deps: {
 				'POST',
 				`/api/v1/apps/${replica.containerId}/dispatch`,
 				body,
+				DISPATCH_AGENT_TIMEOUT_MS,
 			));
 		});
 		fastify.post(`${root}/apps/:appId/redeploy`, { preHandler: authenticate }, async (req) =>
