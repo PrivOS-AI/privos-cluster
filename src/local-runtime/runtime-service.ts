@@ -249,9 +249,9 @@ function buildPolicy(
 			SecurityOpt: profile.SecurityOpt,
 			// Chromium keeps its renderer/GPU shared memory in /dev/shm; Docker's
 			// 64 MB default crashes tabs. A quarter of the memory limit (1 GB at
-			// XL) — shm pages are charged to the container's memory cgroup, so
-			// this never widens what the runtime may use.
-			...(securityProfile === 'browser-sandbox' ? { ShmSize: Math.floor(memoryBytes / 4) } : {}),
+			// XL), never below that default — shm pages are charged to the
+			// container's memory cgroup, so this never widens what it may use.
+			...(securityProfile === 'browser-sandbox' ? { ShmSize: Math.max(64 * 1024 * 1024, Math.floor(memoryBytes / 4)) } : {}),
 			Tmpfs: { '/tmp': `size=${tmpSizeMb}m,mode=1777,nosuid,nodev,noexec` },
 		} as Docker.HostConfig,
 	};

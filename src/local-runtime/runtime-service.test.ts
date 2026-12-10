@@ -912,3 +912,10 @@ test('an unknown security profile is refused before any Docker call', async () =
 	);
 	assert.equal(dockerode.createContainerCalls, 0);
 });
+
+test('a small browser-sandbox runtime never gets less /dev/shm than Docker default 64 MB', async () => {
+	const { service, dockerode, staged } = await setup();
+	const base = baseEnsureReadyRequest({}, staged.digest) as any;
+	await service.ensureReady({ ...base, runtime_spec: { ...base.runtime_spec, security_profile: 'browser-sandbox', resources: { memory_mb: 128, cpus: 0.5, tmp_size_mb: 64 } } });
+	assert.equal([...dockerode.containers.values()][0]!.HostConfig.ShmSize, 64 * 1024 * 1024);
+});
