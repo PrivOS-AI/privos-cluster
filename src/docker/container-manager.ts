@@ -6,8 +6,7 @@ import { resolveImmutableImageReference } from './image-reference.js';
 import { config } from '../config.js';
 import { desiredState } from './desired-state.js';
 import type { ContainerResources, McpRuntimeBinding, McpRuntimeBindingV3, RuntimeSecurityProfile } from '../types/index.js';
-import { RUNTIME_SECURITY_PROFILES } from '../types/index.js';
-import browserSandboxSeccomp from './seccomp/browser-sandbox.json' with { type: 'json' };
+import { profileHostConfig } from './security-profile.js';
 import { getAppNetworkName } from '../services/settings-service.js';
 import { buildMcpRuntimeResourceLabelsV3 } from '../security/mcp-resource-labels-v3.js';
 
@@ -41,32 +40,6 @@ export interface CreateContainerConfig {
      * the default hardened HostConfig (PidsLimit 100, default seccomp).
      */
     securityProfile: RuntimeSecurityProfile | null;
-}
-
-/**
- * Per-profile HostConfig overrides.
- *
- * browser-sandbox: lets Chromium create its own user/pid/net namespaces.
- * The seccomp JSON (src/docker/seccomp/browser-sandbox.json, see the README
- * beside it) is passed inline, so no file is needed on the node. The pid limit
- * covers an idle stack plus the per-session peak of a browser (about 160) for
- * the agreed session cap, with headroom.
- */
-const PROFILE_PID_LIMIT: Record<RuntimeSecurityProfile, number> = { 'browser-sandbox': 1024 };
-const PROFILE_SECCOMP: Record<RuntimeSecurityProfile, string> = {
-	'browser-sandbox': JSON.stringify(browserSandboxSeccomp),
-};
-
-/** Throws on a profile name this agent does not know, instead of silently dropping the hardening change. */
-function profileHostConfig(profile: RuntimeSecurityProfile | null): { SecurityOpt: string[]; PidsLimit: number } {
-	if (profile === null) return { SecurityOpt: ['no-new-privileges:true'], PidsLimit: 100 };
-	if (!(RUNTIME_SECURITY_PROFILES as readonly string[]).includes(profile)) {
-		throw new Error(`unknown_security_profile:${String(profile)}`);
-	}
-	return {
-		SecurityOpt: ['no-new-privileges:true', `seccomp=${PROFILE_SECCOMP[profile]}`],
-		PidsLimit: PROFILE_PID_LIMIT[profile],
-	};
 }
 
 // Default health policy encoded into labels so the (in-memory) health monitor can
@@ -262,7 +235,7 @@ export class ContainerManager {
         env.push(`PORT=${cfg.port}`);
 
         const portKey = `${cfg.port}/tcp`;
-        const profile = profileHostConfig(cfg.securityProfile);
+        const profile = profileHostConfig(cfg.securityProfile, 100);
 
         const container = await this.docker.createContainer({
             Image: resolveImmutableImageReference(cfg.image, cfg.tag, cfg.digest),

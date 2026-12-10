@@ -33,6 +33,7 @@ const addFormats = addFormatsModule as unknown as (ajv: Ajv2020) => void;
 
 import { canonicalJson, jwkThumbprint, sha256Base64Url } from '../security/artifacts.js';
 import { ContractError } from './errors.js';
+import type { RuntimeSecurityProfile } from '../types/index.js';
 import schema from './local-runtime-driver-v3.schema.json' with { type: 'json' };
 
 /** `canonicalHash(value)` — sha256, sorted-key/no-whitespace JSON, unpadded base64url. Reuses the protocol-v3 canonicalization already frozen in `security/artifacts.ts`. */
@@ -85,6 +86,8 @@ export interface EnsureReadyRequest extends Affinity {
 		driver_abi: 'privos-local-runtime-driver-v1';
 		artifact_format: 'oci-image-archive-v1';
 		port: number;
+		/** From the Hub's digest-pinned, reviewed manifest (`runtime.securityProfile`); absent = Docker's default seccomp. */
+		security_profile?: RuntimeSecurityProfile;
 		resources: { memory_mb: number; cpus: number; tmp_size_mb: number };
 	};
 }

@@ -11,7 +11,8 @@ import { RuntimeLedger } from './ledger.js';
 import { ArtifactStore, type ArtifactStoreDocker } from './artifact-store.js';
 import { buildOciArchiveFixture } from './oci-archive-fixture.js';
 import { canonicalHash } from './abi-schema.js';
-import { ArtifactNotStaged, RuntimeNotFound } from './errors.js';
+import { ArtifactNotStaged, ContractError, RuntimeNotFound } from './errors.js';
+import browserSandboxSeccomp from '../docker/seccomp/browser-sandbox.json' with { type: 'json' };
 import { McpBrokerManager } from '../services/mcp-broker.js';
 import type { NodeIdentity } from '../security/node-identity.js';
 
@@ -33,6 +34,8 @@ function tmpBrokerRoot(): string {
 afterEach(() => {
 	for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
+
+const PRE_PROFILE_SPEC_HASH = 'j04n2FIx6mDbaunxcSoMOJS5Ltk7sfsDxbok53-rBRw';
 
 const instantReadiness: ReadinessProbe = { waitReady: async () => {} };
 
@@ -871,4 +874,41 @@ test('startup rebind rebuilds a missing ACTIVE container with the stored credent
 	assert.equal(rebuilt.State.Running, true);
 	assert.ok(rebuilt.Config.Env!.includes(`PRIVOS_AGENT_BOT_CREDENTIAL=${BOT_TOKEN}`));
 	assert.equal(fixture.ledger.getByRuntimeId(ready.runtime_id)!.containerId, rebuilt.Id);
+});
+
+test('a browser-sandbox runtime gets the browser-sandbox seccomp profile, 1024 pids and a /dev/shm sized to a quarter of its memory', async () => {
+	const { service, dockerode, staged } = await setup();
+	const base = baseEnsureReadyRequest({}, staged.digest) as any;
+	await service.ensureReady({
+		...base,
+		runtime_spec: { ...base.runtime_spec, security_profile: 'browser-sandbox', resources: { memory_mb: 4096, cpus: 4, tmp_size_mb: 256 } },
+	});
+	const container = [...dockerode.containers.values()][0]!;
+	assert.deepEqual(container.HostConfig.SecurityOpt, ['no-new-privileges:true', `seccomp=${JSON.stringify(browserSandboxSeccomp)}`]);
+	assert.equal(container.HostConfig.PidsLimit, 1024);
+	assert.equal(container.HostConfig.ShmSize, 1024 * 1024 * 1024);
+	assert.deepEqual(container.HostConfig.CapDrop, ['ALL']);
+	assert.equal(container.HostConfig.ReadonlyRootfs, true);
+});
+
+test('a runtime without a security profile keeps Docker default seccomp, 128 pids, no ShmSize and its pre-profile container spec hash', async () => {
+	const { service, dockerode, staged } = await setup();
+	await service.ensureReady(baseEnsureReadyRequest({}, staged.digest));
+	const container = [...dockerode.containers.values()][0]!;
+	assert.deepEqual(container.HostConfig.SecurityOpt, ['no-new-privileges:true']);
+	assert.equal(container.HostConfig.PidsLimit, 128);
+	assert.equal('ShmSize' in container.HostConfig, false);
+	// Value produced by @privos_ai/app-cluster 0.2.1 for this exact request: a
+	// changed hash would make every running runtime look drifted after upgrade.
+	assert.equal(container.Config.Labels['privos.local-runtime.container-spec-hash'], PRE_PROFILE_SPEC_HASH);
+});
+
+test('an unknown security profile is refused before any Docker call', async () => {
+	const { service, dockerode, staged } = await setup();
+	const base = baseEnsureReadyRequest({}, staged.digest) as any;
+	await assert.rejects(
+		() => service.ensureReady({ ...base, runtime_spec: { ...base.runtime_spec, security_profile: 'privileged' } }),
+		ContractError,
+	);
+	assert.equal(dockerode.createContainerCalls, 0);
 });
