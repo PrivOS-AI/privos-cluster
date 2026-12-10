@@ -30,7 +30,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 // authoring time against the source files in privos-mt-manage. A mismatch
 // here means the vendored copy has drifted from its source and must be
 // re-synced, never silently accepted.
-const EXPECTED_SCHEMA_SHA256 = 'b13bb00bad54941ec235d35aaa045940974619f6d61d0aa9a26c834dfbbd7772';
+const EXPECTED_SCHEMA_SHA256 = 'b08df7644b2ee332abd691d5233efec2bac4981c1ae57b65c062e8b01cf13c51';
 const EXPECTED_VECTORS_SHA256 = '68c670604662260ef929cec0ec1b8c6d4c9e0ecba3471892d75e4efbef7c45c7';
 
 function sha256File(filename: string): string {

@@ -47,6 +47,7 @@ import { AgentBotCredentialStore, agentBotCredentialEnv, validateAgentBotCredent
 import { AffinityConflict, AgentBotCredentialStale, ArtifactNotStaged, RuntimeNotActive, RuntimeNotFound, RuntimeUnavailable } from './errors.js';
 import { RuntimeLedger, type RuntimeRecord } from './ledger.js';
 import type { McpBrokerManager } from '../services/mcp-broker.js';
+import { profileHostConfig } from '../docker/security-profile.js';
 
 export const DRIVER_ABI = 'privos-local-runtime-driver-v1';
 export const SUPERVISOR = 'DOCKER_UNLESS_STOPPED';
@@ -115,7 +116,11 @@ function policyIdentity(
 		image_config_digest: artifact.configDigest,
 		port: request.runtime_spec.port,
 		resources: request.runtime_spec.resources,
-		pids_limit: pidsLimit,
+		pids_limit: profileHostConfig(request.runtime_spec.security_profile ?? null, pidsLimit).PidsLimit,
+		// Only when set: a request without a profile keeps the exact hash it had
+		// before profiles existed, so upgrading the cluster never recreates (or
+		// flags as drifted) a runtime that is already running.
+		...(request.runtime_spec.security_profile ? { security_profile: request.runtime_spec.security_profile } : {}),
 		authorization_phase: activation ? 'ACTIVE' : 'PREACTIVATION',
 		networks: {
 			// Non-internal on purpose — a local app may reach the Internet, same as
@@ -190,6 +195,8 @@ function buildPolicy(
 	const containerSpecHash = canonicalHash(identity);
 	const { memory_mb: memoryMb, cpus, tmp_size_mb: tmpSizeMb } = request.runtime_spec.resources;
 	const memoryBytes = memoryMb * 1024 * 1024;
+	const securityProfile = request.runtime_spec.security_profile ?? null;
+	const profile = profileHostConfig(securityProfile, config.pidsLimit);
 	const port = request.runtime_spec.port;
 	const portKey = `${port}/tcp`;
 
@@ -233,13 +240,18 @@ function buildPolicy(
 			CpuShares: Math.round(1024 * cpus),
 			NetworkMode: config.privateNetwork,
 			OomKillDisable: false,
-			PidsLimit: config.pidsLimit,
+			PidsLimit: profile.PidsLimit,
 			PortBindings: {},
 			Privileged: false,
 			PublishAllPorts: false,
 			ReadonlyRootfs: true,
 			RestartPolicy: { Name: 'unless-stopped' },
-			SecurityOpt: ['no-new-privileges:true'],
+			SecurityOpt: profile.SecurityOpt,
+			// Chromium keeps its renderer/GPU shared memory in /dev/shm; Docker's
+			// 64 MB default crashes tabs. A quarter of the memory limit (1 GB at
+			// XL), never below that default — shm pages are charged to the
+			// container's memory cgroup, so this never widens what it may use.
+			...(securityProfile === 'browser-sandbox' ? { ShmSize: Math.max(64 * 1024 * 1024, Math.floor(memoryBytes / 4)) } : {}),
 			Tmpfs: { '/tmp': `size=${tmpSizeMb}m,mode=1777,nosuid,nodev,noexec` },
 		} as Docker.HostConfig,
 	};

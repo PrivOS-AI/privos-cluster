@@ -101,6 +101,7 @@
         "driver_abi": { "const": "privos-local-runtime-driver-v1" },
         "artifact_format": { "const": "oci-image-archive-v1" },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "security_profile": { "enum": ["browser-sandbox"] },
         "resources": {
           "type": "object",
           "additionalProperties": false,
