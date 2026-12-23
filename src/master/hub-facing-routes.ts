@@ -7,7 +7,7 @@ import type { DeploymentService } from './deployment-service.js';
 import type { AppLifecycleService } from './app-lifecycle-service.js';
 import type { MasterRepositories } from './repositories.js';
 import type { MasterApp } from './types.js';
-import { DISPATCH_AGENT_TIMEOUT_MS, UPGRADE_INSPECT_AGENT_TIMEOUT_MS } from './agent-client.js';
+import { DISPATCH_AGENT_TIMEOUT_MS, INSTALL_INSPECT_AGENT_TIMEOUT_MS, UPGRADE_INSPECT_AGENT_TIMEOUT_MS } from './agent-client.js';
 import type { AgentClient, AgentResponse } from './agent-client.js';
 import type { McpSecurityVerifier } from './mcp-security.js';
 import { verifyMarketplaceReleaseAttestation } from './mcp-security.js';
@@ -534,7 +534,7 @@ export function hubFacingRoutes(deps: {
 			const inspectedResponse = await deps.agentClient.request(node, workspaceId(req), 'POST', '/api/v1/mcp/images/inspect', {
 				image: grant.deployment.image,
 				digest: grant.deployment.imageDigest,
-			});
+			}, INSTALL_INSPECT_AGENT_TIMEOUT_MS);
 			if (inspectedResponse.status >= 300) return sendAgent(reply, inspectedResponse);
 			const inspected = inspectedResponse.body as { imageDigest: string; manifestDigest: string };
 			if (
@@ -602,7 +602,7 @@ export function hubFacingRoutes(deps: {
 			const inspectedResponse = await deps.agentClient.request(node, workspaceId(req), 'POST', '/api/v1/mcp/images/inspect', {
 				image: grant.deployment.image,
 				digest: grant.deployment.imageDigest,
-			});
+			}, INSTALL_INSPECT_AGENT_TIMEOUT_MS);
 			if (inspectedResponse.status >= 300) return sendAgent(reply, inspectedResponse);
 			const inspected = inspectedResponse.body as { imageDigest: string; manifestDigest: string };
 			if (
@@ -929,7 +929,7 @@ export function hubFacingRoutes(deps: {
 					mcpRuntimeInstallationId: runtimeInstallationId,
 					state: { $ne: 'REMOVED' },
 				});
-				if (!app) return reply.code(404).send({ error: 'mcp_v3_runtime_not_found' });
+				if (!app) return refuse('MCP_V3_RUNTIME_NOT_FOUND', 'mcp_v3_runtime_not_found');
 
 				// The byte-exact check that gates installs, reused unchanged: pull +
 				// inspect the NEW image and confirm its manifest label reduces to the

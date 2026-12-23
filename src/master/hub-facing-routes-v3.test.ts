@@ -3,7 +3,7 @@ import test from 'node:test';
 import Fastify from 'fastify';
 
 import { hubFacingRoutes } from './hub-facing-routes.js';
-import { UPGRADE_INSPECT_AGENT_TIMEOUT_MS } from './agent-client.js';
+import { INSTALL_INSPECT_AGENT_TIMEOUT_MS, UPGRADE_INSPECT_AGENT_TIMEOUT_MS } from './agent-client.js';
 import { getClusterMcpMetrics, resetClusterMcpMetricsForTests } from '../services/mcp-observability.js';
 
 test('all Hub-facing v3 provisioning identity and install routes fail closed while the flag is off', async (t) => {
@@ -779,8 +779,8 @@ test('the inspect reference drops the running digest pin, so an upgrade can name
 	assert.equal(inspectPayload.digest, targetDigest);
 });
 
-for (const failure of ['inspect', 'app-read'] as const) {
-	test(`a ${failure} throw before the swap answers 409 with a signed REFUSED, never a bare 500`, async (t) => {
+for (const failure of ['inspect', 'app-read', 'app-missing'] as const) {
+	test(`a ${failure} failure before the swap answers 409 with a signed REFUSED, never a bare 500`, async (t) => {
 		const fastify = Fastify();
 		t.after(() => fastify.close());
 		const previousDigest = `sha256:${'e'.repeat(64)}`;
@@ -799,7 +799,7 @@ for (const failure of ['inspect', 'app-read'] as const) {
 			repositories: {
 				apps: { findOne: async () => {
 					if (failure === 'app-read') throw new Error('mongo down');
-					return { image: 'registry.example/app' };
+					return failure === 'app-missing' ? null : { image: 'registry.example/app' };
 				} },
 				nodes: { findOne: async () => ({ nodeId: 'node-1' }) },
 			} as any,
@@ -830,7 +830,7 @@ for (const failure of ['inspect', 'app-read'] as const) {
 				resourceManifestHash: 'r'.repeat(43), runtimeResourceInventoryHash: 'i'.repeat(43),
 			},
 		});
-		const code = failure === 'inspect' ? 'AGENT_INSPECT_UNREACHABLE' : 'CLUSTER_STATE_UNAVAILABLE';
+		const code = { inspect: 'AGENT_INSPECT_UNREACHABLE', 'app-read': 'CLUSTER_STATE_UNAVAILABLE', 'app-missing': 'MCP_V3_RUNTIME_NOT_FOUND' }[failure];
 		assert.equal(response.statusCode, 409);
 		assert.deepEqual(response.json(), {
 			state: 'REFUSED', error: code.toLowerCase(), clusterAppId: 'cluster-app-1',
@@ -842,6 +842,44 @@ for (const failure of ['inspect', 'app-read'] as const) {
 		assert.equal(signed.runningImageDigest, previousDigest);
 		assert.equal(upgradeCalls, 0);
 		assert.equal(inspectTimeout, failure === 'inspect' ? UPGRADE_INSPECT_AGENT_TIMEOUT_MS : undefined);
+	});
+}
+
+for (const [path, payload] of [
+	['mcp/apps/install', { deploymentGrant: 'signed' }],
+	['mcp/v3/apps/install', { deploymentGrantJws: 'signed' }],
+] as const) {
+	test(`${path} gives the image inspect its pull-aware timeout`, async (t) => {
+		const fastify = Fastify();
+		t.after(() => fastify.close());
+		let inspectTimeout: number | undefined;
+		const grant = { installationId: 'installation-1', deployment: { image: 'registry.example/app', imageDigest: `sha256:${'f'.repeat(64)}` } };
+		await fastify.register(hubFacingRoutes({
+			auth: { verify: async (workspaceId: string) => ({ workspaceId }) } as any,
+			deployment: {} as any,
+			lifecycle: {} as any,
+			repositories: { nodes: { findOne: async () => ({ nodeId: 'node-1' }) } } as any,
+			agentClient: {
+				request: async (...args: unknown[]) => {
+					inspectTimeout = args[5] as number;
+					return { status: 422, headers: {}, body: { error: 'mcp_manifest_label_missing' } };
+				},
+			} as any,
+			baseDomain: 'apps.example.com',
+			mcpSecurity: {
+				consumeDeploymentGrant: async () => grant,
+				consumeProvisioningDeploymentGrantV3: async () => grant,
+			} as any,
+			mcpV2Enabled: true, mcpV3Enabled: true, mcpReconfigureEnabled: true, mcpUpgradeEnabled: true,
+			clusterMasterIdentity: {} as any,
+			mcpReleaseAuthorityJwks: [],
+		}));
+		await fastify.ready();
+		const response = await fastify.inject({
+			method: 'POST', url: `/w/workspace-1/api/v1/${path}`, headers: { authorization: 'Bearer test' }, payload,
+		});
+		assert.equal(response.statusCode, 422);
+		assert.equal(inspectTimeout, INSTALL_INSPECT_AGENT_TIMEOUT_MS);
 	});
 }
 
