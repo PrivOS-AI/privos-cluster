@@ -3,6 +3,7 @@ import test from 'node:test';
 import Fastify from 'fastify';
 
 import { hubFacingRoutes } from './hub-facing-routes.js';
+import { UPGRADE_INSPECT_AGENT_TIMEOUT_MS } from './agent-client.js';
 import { getClusterMcpMetrics, resetClusterMcpMetricsForTests } from '../services/mcp-observability.js';
 
 test('all Hub-facing v3 provisioning identity and install routes fail closed while the flag is off', async (t) => {
@@ -777,6 +778,72 @@ test('the inspect reference drops the running digest pin, so an upgrade can name
 	assert.ok(!inspectPayload.image.includes('@'), 'the inspect reference must carry no digest pin');
 	assert.equal(inspectPayload.digest, targetDigest);
 });
+
+for (const failure of ['inspect', 'app-read'] as const) {
+	test(`a ${failure} throw before the swap answers 409 with a signed REFUSED, never a bare 500`, async (t) => {
+		const fastify = Fastify();
+		t.after(() => fastify.close());
+		const previousDigest = `sha256:${'e'.repeat(64)}`;
+		let upgradeCalls = 0;
+		let inspectTimeout: number | undefined;
+		let signed: any;
+		const command = {
+			revision: 1, runtimeInstallationId: 'runtime-1', clusterAppId: 'cluster-app-1',
+			targetImageDigest: `sha256:${'f'.repeat(64)}`,
+			previousManifestDigest: previousDigest, previousImageDigest: previousDigest,
+		};
+		await fastify.register(hubFacingRoutes({
+			auth: { verify: async (workspaceId: string) => ({ workspaceId }) } as any,
+			deployment: { upgradeMcpV3: async () => { upgradeCalls += 1; } } as any,
+			lifecycle: {} as any,
+			repositories: {
+				apps: { findOne: async () => {
+					if (failure === 'app-read') throw new Error('mongo down');
+					return { image: 'registry.example/app' };
+				} },
+				nodes: { findOne: async () => ({ nodeId: 'node-1' }) },
+			} as any,
+			agentClient: {
+				request: async (...args: unknown[]) => {
+					inspectTimeout = args[5] as number;
+					throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+				},
+			} as any,
+			baseDomain: 'apps.example.com',
+			mcpSecurity: { consumeUpgradeCommandV3: async () => command as any } as any,
+			mcpV2Enabled: false, mcpV3Enabled: true, mcpReconfigureEnabled: true, mcpUpgradeEnabled: true,
+			clusterMasterIdentity: {
+				signUpgradeAcknowledgement: async (input: any) => {
+					signed = input;
+					return { compact: 'h.p.s', artifactHash: 'A'.repeat(43), kid: 'kid-1' };
+				},
+			} as any,
+			mcpReleaseAuthorityJwks: [],
+		}));
+		await fastify.ready();
+		const response = await fastify.inject({
+			method: 'POST', url: '/w/workspace-1/api/v1/mcp/v3/apps/runtime-1/upgrade',
+			headers: { authorization: 'Bearer test' },
+			payload: {
+				upgradeCommandJws: 'signed', issuer: 'urn:privos:hub:deployment-1', deploymentId: 'deployment-1',
+				generationId: 'generation-1', generationNumber: 1, clusterAppId: 'cluster-app-1', mcpAppId: 'mcp-app-1',
+				resourceManifestHash: 'r'.repeat(43), runtimeResourceInventoryHash: 'i'.repeat(43),
+			},
+		});
+		const code = failure === 'inspect' ? 'AGENT_INSPECT_UNREACHABLE' : 'CLUSTER_STATE_UNAVAILABLE';
+		assert.equal(response.statusCode, 409);
+		assert.deepEqual(response.json(), {
+			state: 'REFUSED', error: code.toLowerCase(), clusterAppId: 'cluster-app-1',
+			runtimeInstallationId: 'runtime-1', revision: 1,
+			acknowledgement: { compact: 'h.p.s', artifactHash: 'A'.repeat(43), kid: 'kid-1' },
+		});
+		assert.equal(signed.state, 'REFUSED');
+		assert.equal(signed.errorCode, code);
+		assert.equal(signed.runningImageDigest, previousDigest);
+		assert.equal(upgradeCalls, 0);
+		assert.equal(inspectTimeout, failure === 'inspect' ? UPGRADE_INSPECT_AGENT_TIMEOUT_MS : undefined);
+	});
+}
 
 /**
  * The dispatch 409 used to be silent. When every app container in the fleet
