@@ -155,6 +155,8 @@ export function hubFacingRoutes(deps: {
 			}
 		};
 		const root = '/w/:workspaceId/api/v1';
+		/** Installations whose upgrade is being decided or applied. The upgrade route is `upgradeMcpV3`'s only caller. */
+		const upgradesInFlight = new Set<string>();
 		fastify.get(`${root}/health`, { preHandler: authenticate }, async () => ({
 			status: 'ok',
 			service: 'privos-apps-master',
@@ -857,30 +859,182 @@ export function hubFacingRoutes(deps: {
 				});
 			}
 
-			let app: MasterApp | null = null;
+			// A second command for an installation whose first one is still being applied (a Hub
+			// resume) gets NO acknowledgement: any signed REFUSED here would tell the Hub nothing is
+			// moving while containers are being swapped. Checked and taken with no await in between.
+			// ponytail: in-memory, like WorkspaceLock — one master process; a restart forgets it.
+			const inFlightKey = `${workspaceId(req)}:${runtimeInstallationId}`;
+			if (upgradesInFlight.has(inFlightKey)) {
+				return reply.code(409).send({
+					error: 'upgrade_in_progress',
+					clusterAppId: command.clusterAppId,
+					runtimeInstallationId: command.runtimeInstallationId,
+					revision: command.revision,
+				});
+			}
+			upgradesInFlight.add(inFlightKey);
+			// Decides every refusal and runs the swap while the installation is held.
+			const decideAndSwap = async () => {
+				let app: MasterApp | null = null;
 
-			// Every refusal/failure past this point signs an acknowledgement — the
-			// Hub parses 409 bodies looking for one, and a bare `{error}` here
-			// makes it dereference a missing field. `currentApp` is re-read rather
-			// than trusting a snapshot taken before a slow operation (the swap
-			// path especially — see the call below), falling back to it only if
-			// the generation has genuinely disappeared between reads.
-			const signRefusalAcknowledgement = async (
-				state: 'REFUSED' | 'ROLLED_BACK' | 'FAILED',
-				errorCode: string,
-			) => {
-				const currentApp = await deps.repositories.apps.findOne({
-					workspaceId: workspaceId(req),
-					kind: 'mcp-v3',
-					mcpRuntimeInstallationId: runtimeInstallationId,
-					state: { $ne: 'REMOVED' },
-				}).catch((error: unknown) => {
-					// A REFUSED ack means nothing moved, so the earlier snapshot (or the command's own
-					// previous digests) is accurate. Any other state must not be signed from stale data.
-					if (state !== 'REFUSED') throw error;
-					return null;
-				}) ?? app;
-				return deps.clusterMasterIdentity.signUpgradeAcknowledgement({
+				// Every refusal/failure past this point signs an acknowledgement — the
+				// Hub parses 409 bodies looking for one, and a bare `{error}` here
+				// makes it dereference a missing field. `currentApp` is re-read rather
+				// than trusting a snapshot taken before a slow operation (the swap
+				// path especially — see the call below), falling back to it only if
+				// the generation has genuinely disappeared between reads.
+				const signRefusalAcknowledgement = async (
+					state: 'REFUSED' | 'ROLLED_BACK' | 'FAILED',
+					errorCode: string,
+				) => {
+					const readApp = await deps.repositories.apps.findOne({
+						workspaceId: workspaceId(req),
+						kind: 'mcp-v3',
+						mcpRuntimeInstallationId: runtimeInstallationId,
+						state: { $ne: 'REMOVED' },
+					}).catch((error: unknown) => {
+						// A REFUSED ack means nothing moved, so the earlier snapshot (or the command's own
+						// previous digests) is accurate. Any other state must not be signed from stale data.
+						if (state !== 'REFUSED') throw error;
+						return null;
+					});
+					const currentApp = readApp ?? app;
+					return deps.clusterMasterIdentity.signUpgradeAcknowledgement({
+						operationId: command.operationId,
+						clusterId: command.clusterId,
+						workspaceId: command.workspaceId,
+						deploymentId: command.deploymentId,
+						generationId: command.generationId,
+						generationNumber: command.generationNumber,
+						revision: command.revision,
+						runtimeInstallationId: command.runtimeInstallationId,
+						clusterAppId: command.clusterAppId,
+						runningManifestDigest: currentApp?.manifestDigest ?? command.previousManifestDigest,
+						runningImageDigest: currentApp?.imageDigest ?? command.previousImageDigest,
+						resourceManifestHash: command.resourceManifestHash,
+						runtimeResourceInventoryHash: command.runtimeResourceInventoryHash,
+						upgradeEpoch: command.upgradeEpoch,
+						swapStrategy: currentApp?.mcpLastSwapStrategy ?? 'STOP_THEN_CREATE',
+						state,
+						upgradedAt: null,
+						errorCode,
+						// Every REFUSED is signed while this request holds the installation; the flag also
+						// promises fresh digests, so it is left off when the app could not be re-read.
+						...(state === 'REFUSED' && readApp ? { refusalDecidedUnderLock: true as const } : {}),
+					});
+				};
+
+				const refuse = async (errorCode: string, error: string) => {
+					const acknowledgement = await signRefusalAcknowledgement('REFUSED', errorCode);
+					return reply.code(409).send({
+						state: 'REFUSED',
+						error,
+						clusterAppId: command.clusterAppId,
+						runtimeInstallationId: command.runtimeInstallationId,
+						revision: command.revision,
+						acknowledgement: {
+							compact: acknowledgement.compact,
+							artifactHash: acknowledgement.artifactHash,
+							kid: acknowledgement.kid,
+						},
+					});
+				};
+
+				// The command is already consumed and no container has been touched yet, so every
+				// failure in this block — returned or thrown — must answer with a signed REFUSED.
+				// A bare 500 leaves the Hub stranded mid-upgrade.
+				let thrownCode = 'CLUSTER_STATE_UNAVAILABLE';
+				try {
+					app = await deps.repositories.apps.findOne({
+						workspaceId: workspaceId(req),
+						kind: 'mcp-v3',
+						mcpRuntimeInstallationId: runtimeInstallationId,
+						state: { $ne: 'REMOVED' },
+					});
+					if (!app) return refuse('MCP_V3_RUNTIME_NOT_FOUND', 'mcp_v3_runtime_not_found');
+
+					// The byte-exact check that gates installs, reused unchanged: pull +
+					// inspect the NEW image and confirm its manifest label reduces to the
+					// pinned digest before anything about the running container moves.
+					const node = await deps.repositories.nodes.findOne({ status: 'ACTIVE' });
+					if (!node) return refuse('CAPACITY_UNAVAILABLE', 'CAPACITY_UNAVAILABLE');
+					// `app.image` is pinned to the digest currently RUNNING, and an upgrade
+					// exists precisely to move off it. `resolveImmutableImageReference`
+					// refuses a reference whose existing pin disagrees with the requested
+					// digest, so passing it verbatim fails every upgrade before any
+					// container is touched. Install never hits this because the pin it
+					// passes is the digest it is installing. Send the repository and let
+					// the agent compose repository@targetImageDigest; the equality check
+					// below still binds the answer to what the command authorized.
+					const imageRepository = app.image.replace(/@sha256:[a-f0-9]{64}$/, '');
+					thrownCode = 'AGENT_INSPECT_UNREACHABLE';
+					const inspectedResponse = await deps.agentClient.request(node, workspaceId(req), 'POST', '/api/v1/mcp/images/inspect', {
+						image: imageRepository,
+						digest: command.targetImageDigest,
+					}, UPGRADE_INSPECT_AGENT_TIMEOUT_MS);
+					if (inspectedResponse.status >= 300) {
+						return refuse('INSPECTED_ARTIFACT_UNAVAILABLE', 'inspected_artifact_unavailable');
+					}
+					const inspected = inspectedResponse.body as { imageDigest: string; manifestDigest: string };
+					if (
+						inspected.imageDigest !== command.targetImageDigest ||
+						inspected.manifestDigest !== command.targetManifestDigest
+					) {
+						return refuse('INSPECTED_ARTIFACT_BINDING_MISMATCH', 'inspected_artifact_binding_mismatch');
+					}
+				} catch (error) {
+					recordClusterMcpEvent({
+						event: 'provisioning',
+						outcome: 'denied',
+						boundary: 'master_upgrade',
+						reason: clusterMcpSafeReason(error, thrownCode.toLowerCase()),
+						correlationId: runtimeInstallationId,
+					});
+					return refuse(thrownCode, thrownCode.toLowerCase());
+				}
+
+				let applied;
+				try {
+					applied = await deps.deployment.upgradeMcpV3(workspaceId(req), command);
+				} catch (error) {
+					const errorCode = clusterMcpSafeReason(error, 'upgrade_failed');
+					recordClusterMcpEvent({
+						event: 'provisioning',
+						outcome: 'denied',
+						boundary: 'master_upgrade',
+						reason: errorCode,
+						correlationId: runtimeInstallationId,
+					});
+					// `upgradeMcpV3` tags an error with this code ONLY from inside the
+					// try/catch that wraps the per-replica agent loop and the
+					// persistence write — i.e. only once a container was actually
+					// touched (or Mongo was). Every guard before that point (unknown
+					// generation, stale epoch, app not RUNNING, ...) throws a plain or
+					// McpProtocolV3Error with no such code, so this is an exact,
+					// non-inferred signal that nothing was touched — not a guess based
+					// on the error's message. See the schema doc on `state: 'REFUSED'`.
+					const swapErrorCode = (error as { code?: unknown } | undefined)?.code;
+					const touchedContainer =
+						swapErrorCode === 'MCP_V3_UPGRADE_SWAP_FAILED' || swapErrorCode === 'MCP_V3_UPGRADE_PERSISTENCE_FAILED';
+					const rolledBack = (error as { rolledBack?: unknown } | undefined)?.rolledBack === true;
+					const state = !touchedContainer ? 'REFUSED' : rolledBack ? 'ROLLED_BACK' : 'FAILED';
+					const acknowledgement = await signRefusalAcknowledgement(
+						state,
+						errorCode.toUpperCase().replace(/[^A-Z0-9_]/g, '_'),
+					);
+					return reply.code(409).send({
+						state,
+						clusterAppId: command.clusterAppId,
+						runtimeInstallationId: command.runtimeInstallationId,
+						revision: command.revision,
+						acknowledgement: {
+							compact: acknowledgement.compact,
+							artifactHash: acknowledgement.artifactHash,
+							kid: acknowledgement.kid,
+						},
+					});
+				}
+				const acknowledgement = await deps.clusterMasterIdentity.signUpgradeAcknowledgement({
 					operationId: command.operationId,
 					clusterId: command.clusterId,
 					workspaceId: command.workspaceId,
@@ -890,26 +1044,31 @@ export function hubFacingRoutes(deps: {
 					revision: command.revision,
 					runtimeInstallationId: command.runtimeInstallationId,
 					clusterAppId: command.clusterAppId,
-					runningManifestDigest: currentApp?.manifestDigest ?? command.previousManifestDigest,
-					runningImageDigest: currentApp?.imageDigest ?? command.previousImageDigest,
+					runningManifestDigest: applied.app.manifestDigest ?? command.targetManifestDigest,
+					runningImageDigest: applied.app.imageDigest,
 					resourceManifestHash: command.resourceManifestHash,
 					runtimeResourceInventoryHash: command.runtimeResourceInventoryHash,
 					upgradeEpoch: command.upgradeEpoch,
-					swapStrategy: currentApp?.mcpLastSwapStrategy ?? 'STOP_THEN_CREATE',
-					state,
-					upgradedAt: null,
-					errorCode,
+					swapStrategy: applied.swapStrategy,
+					state: 'UPGRADED',
+					upgradedAt: applied.app.updatedAt.toISOString(),
+					errorCode: null,
 				});
-			};
-
-			const refuse = async (errorCode: string, error: string) => {
-				const acknowledgement = await signRefusalAcknowledgement('REFUSED', errorCode);
-				return reply.code(409).send({
-					state: 'REFUSED',
-					error,
-					clusterAppId: command.clusterAppId,
-					runtimeInstallationId: command.runtimeInstallationId,
+				recordClusterMcpEvent({
+					event: 'provisioning',
+					outcome: 'changed',
+					boundary: 'master_upgrade',
+					reason: 'upgraded',
+					correlationId: runtimeInstallationId,
+				});
+				const upgradePublicUrl = deps.deployment.publicUrlFor(applied.app.subdomain);
+				return reply.code(200).send({
+					state: 'UPGRADED',
+					clusterAppId: applied.app.appId,
+					runtimeInstallationId,
 					revision: command.revision,
+					...(upgradePublicUrl ? { publicUrl: upgradePublicUrl } : {}),
+					...(applied.securityProfile !== undefined ? { securityProfile: applied.securityProfile } : {}),
 					acknowledgement: {
 						compact: acknowledgement.compact,
 						artifactHash: acknowledgement.artifactHash,
@@ -917,142 +1076,11 @@ export function hubFacingRoutes(deps: {
 					},
 				});
 			};
-
-			// The command is already consumed and no container has been touched yet, so every
-			// failure in this block — returned or thrown — must answer with a signed REFUSED.
-			// A bare 500 leaves the Hub stranded mid-upgrade.
-			let thrownCode = 'CLUSTER_STATE_UNAVAILABLE';
 			try {
-				app = await deps.repositories.apps.findOne({
-					workspaceId: workspaceId(req),
-					kind: 'mcp-v3',
-					mcpRuntimeInstallationId: runtimeInstallationId,
-					state: { $ne: 'REMOVED' },
-				});
-				if (!app) return refuse('MCP_V3_RUNTIME_NOT_FOUND', 'mcp_v3_runtime_not_found');
-
-				// The byte-exact check that gates installs, reused unchanged: pull +
-				// inspect the NEW image and confirm its manifest label reduces to the
-				// pinned digest before anything about the running container moves.
-				const node = await deps.repositories.nodes.findOne({ status: 'ACTIVE' });
-				if (!node) return refuse('CAPACITY_UNAVAILABLE', 'CAPACITY_UNAVAILABLE');
-				// `app.image` is pinned to the digest currently RUNNING, and an upgrade
-				// exists precisely to move off it. `resolveImmutableImageReference`
-				// refuses a reference whose existing pin disagrees with the requested
-				// digest, so passing it verbatim fails every upgrade before any
-				// container is touched. Install never hits this because the pin it
-				// passes is the digest it is installing. Send the repository and let
-				// the agent compose repository@targetImageDigest; the equality check
-				// below still binds the answer to what the command authorized.
-				const imageRepository = app.image.replace(/@sha256:[a-f0-9]{64}$/, '');
-				thrownCode = 'AGENT_INSPECT_UNREACHABLE';
-				const inspectedResponse = await deps.agentClient.request(node, workspaceId(req), 'POST', '/api/v1/mcp/images/inspect', {
-					image: imageRepository,
-					digest: command.targetImageDigest,
-				}, UPGRADE_INSPECT_AGENT_TIMEOUT_MS);
-				if (inspectedResponse.status >= 300) {
-					return refuse('INSPECTED_ARTIFACT_UNAVAILABLE', 'inspected_artifact_unavailable');
-				}
-				const inspected = inspectedResponse.body as { imageDigest: string; manifestDigest: string };
-				if (
-					inspected.imageDigest !== command.targetImageDigest ||
-					inspected.manifestDigest !== command.targetManifestDigest
-				) {
-					return refuse('INSPECTED_ARTIFACT_BINDING_MISMATCH', 'inspected_artifact_binding_mismatch');
-				}
-			} catch (error) {
-				recordClusterMcpEvent({
-					event: 'provisioning',
-					outcome: 'denied',
-					boundary: 'master_upgrade',
-					reason: clusterMcpSafeReason(error, thrownCode.toLowerCase()),
-					correlationId: runtimeInstallationId,
-				});
-				return refuse(thrownCode, thrownCode.toLowerCase());
+				return await decideAndSwap();
+			} finally {
+				upgradesInFlight.delete(inFlightKey);
 			}
-
-			let applied;
-			try {
-				applied = await deps.deployment.upgradeMcpV3(workspaceId(req), command);
-			} catch (error) {
-				const errorCode = clusterMcpSafeReason(error, 'upgrade_failed');
-				recordClusterMcpEvent({
-					event: 'provisioning',
-					outcome: 'denied',
-					boundary: 'master_upgrade',
-					reason: errorCode,
-					correlationId: runtimeInstallationId,
-				});
-				// `upgradeMcpV3` tags an error with this code ONLY from inside the
-				// try/catch that wraps the per-replica agent loop and the
-				// persistence write — i.e. only once a container was actually
-				// touched (or Mongo was). Every guard before that point (unknown
-				// generation, stale epoch, app not RUNNING, ...) throws a plain or
-				// McpProtocolV3Error with no such code, so this is an exact,
-				// non-inferred signal that nothing was touched — not a guess based
-				// on the error's message. See the schema doc on `state: 'REFUSED'`.
-				const swapErrorCode = (error as { code?: unknown } | undefined)?.code;
-				const touchedContainer =
-					swapErrorCode === 'MCP_V3_UPGRADE_SWAP_FAILED' || swapErrorCode === 'MCP_V3_UPGRADE_PERSISTENCE_FAILED';
-				const rolledBack = (error as { rolledBack?: unknown } | undefined)?.rolledBack === true;
-				const state = !touchedContainer ? 'REFUSED' : rolledBack ? 'ROLLED_BACK' : 'FAILED';
-				const acknowledgement = await signRefusalAcknowledgement(
-					state,
-					errorCode.toUpperCase().replace(/[^A-Z0-9_]/g, '_'),
-				);
-				return reply.code(409).send({
-					state,
-					clusterAppId: command.clusterAppId,
-					runtimeInstallationId: command.runtimeInstallationId,
-					revision: command.revision,
-					acknowledgement: {
-						compact: acknowledgement.compact,
-						artifactHash: acknowledgement.artifactHash,
-						kid: acknowledgement.kid,
-					},
-				});
-			}
-			const acknowledgement = await deps.clusterMasterIdentity.signUpgradeAcknowledgement({
-				operationId: command.operationId,
-				clusterId: command.clusterId,
-				workspaceId: command.workspaceId,
-				deploymentId: command.deploymentId,
-				generationId: command.generationId,
-				generationNumber: command.generationNumber,
-				revision: command.revision,
-				runtimeInstallationId: command.runtimeInstallationId,
-				clusterAppId: command.clusterAppId,
-				runningManifestDigest: applied.app.manifestDigest ?? command.targetManifestDigest,
-				runningImageDigest: applied.app.imageDigest,
-				resourceManifestHash: command.resourceManifestHash,
-				runtimeResourceInventoryHash: command.runtimeResourceInventoryHash,
-				upgradeEpoch: command.upgradeEpoch,
-				swapStrategy: applied.swapStrategy,
-				state: 'UPGRADED',
-				upgradedAt: applied.app.updatedAt.toISOString(),
-				errorCode: null,
-			});
-			recordClusterMcpEvent({
-				event: 'provisioning',
-				outcome: 'changed',
-				boundary: 'master_upgrade',
-				reason: 'upgraded',
-				correlationId: runtimeInstallationId,
-			});
-			const upgradePublicUrl = deps.deployment.publicUrlFor(applied.app.subdomain);
-			return reply.code(200).send({
-				state: 'UPGRADED',
-				clusterAppId: applied.app.appId,
-				runtimeInstallationId,
-				revision: command.revision,
-				...(upgradePublicUrl ? { publicUrl: upgradePublicUrl } : {}),
-				...(applied.securityProfile !== undefined ? { securityProfile: applied.securityProfile } : {}),
-				acknowledgement: {
-					compact: acknowledgement.compact,
-					artifactHash: acknowledgement.artifactHash,
-					kid: acknowledgement.kid,
-				},
-			});
 		});
 
 		/**

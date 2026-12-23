@@ -229,3 +229,22 @@ test('runtime inventory attestation requires complete persisted inventory and bi
 		/runtime_resource_inventory_invalid/,
 	);
 });
+
+test('an upgrade acknowledgement carries refusalDecidedUnderLock only when the caller sets it', async () => {
+	const identity = new ClusterMasterIdentity(fakeRepositories().repositories, new KeyCipher(Buffer.alloc(32, 9)), 'cluster-1');
+	const input = {
+		operationId: '11111111-1111-4111-8111-111111111111',
+		clusterId: 'cluster-1', workspaceId: 'workspace-1', deploymentId: 'deployment-1',
+		generationId: 'generation-1', generationNumber: 1, revision: 2,
+		runtimeInstallationId: 'runtime-1', clusterAppId: 'app-1',
+		runningManifestDigest: `sha256:${'a'.repeat(64)}`, runningImageDigest: `sha256:${'a'.repeat(64)}`,
+		resourceManifestHash: 'r'.repeat(43), runtimeResourceInventoryHash: 'i'.repeat(43),
+		upgradeEpoch: 2, swapStrategy: 'STOP_THEN_CREATE' as const, state: 'REFUSED' as const,
+		upgradedAt: null, errorCode: 'CAPACITY_UNAVAILABLE',
+	};
+	const decode = (compact: string) => JSON.parse(Buffer.from(compact.split('.')[1]!, 'base64url').toString('utf8'));
+	const flagged = await identity.signUpgradeAcknowledgement({ ...input, refusalDecidedUnderLock: true });
+	assert.equal(decode(flagged.compact).refusalDecidedUnderLock, true);
+	const plain = await identity.signUpgradeAcknowledgement(input);
+	assert.equal('refusalDecidedUnderLock' in decode(plain.compact), false);
+});

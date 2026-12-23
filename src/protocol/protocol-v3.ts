@@ -429,6 +429,11 @@ export const ClusterUpgradeAcknowledgementPayloadV3Schema = z.object({
 	state: z.enum(['UPGRADED', 'ROLLED_BACK', 'FAILED', 'REFUSED']),
 	upgradedAt: z.string().datetime().nullable(),
 	errorCode: SafeReasonCode.nullable(),
+	/**
+	 * Only on a REFUSED: no swap for this installation was in flight when it was decided, and
+	 * `runningManifestDigest`/`runningImageDigest` were read then. Absent means no such guarantee.
+	 */
+	refusalDecidedUnderLock: z.literal(true).optional(),
 }).strict().superRefine((value, ctx) => {
 	if (value.state === 'UPGRADED' && value.upgradedAt === null) {
 		ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['upgradedAt'], message: 'an upgraded revision must carry its timestamp' });

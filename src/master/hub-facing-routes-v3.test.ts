@@ -327,6 +327,7 @@ test('v3 upgrade refuses a new image whose manifest label does not reduce to the
 				// FAILED — the Hub must be able to return the installation to
 				// ACTIVE and treat this as a normal, retryable refusal.
 				assert.equal(input.state, 'REFUSED');
+				assert.equal(input.refusalDecidedUnderLock, true);
 				return { compact: 'header.payload.signature', artifactHash: 'A'.repeat(43), kid: 'kid-1' };
 			},
 		} as any,
@@ -614,6 +615,7 @@ test('B3: a pre-swap refusal that touched no container is acked REFUSED, never F
 		clusterMasterIdentity: {
 			signUpgradeAcknowledgement: async (input: any) => {
 				assert.equal(input.state, 'REFUSED');
+				assert.equal(input.refusalDecidedUnderLock, true);
 				assert.equal(input.runningManifestDigest, command.previousManifestDigest, 'nothing moved — still the previous digest');
 				return { compact: 'header.payload.signature', artifactHash: 'A'.repeat(43), kid: 'kid-1' };
 			},
@@ -685,6 +687,7 @@ test('a CAPACITY_UNAVAILABLE refusal (no active node) carries a signed REFUSED a
 		clusterMasterIdentity: {
 			signUpgradeAcknowledgement: async (input: any) => {
 				assert.equal(input.state, 'REFUSED');
+				assert.equal(input.refusalDecidedUnderLock, true);
 				return { compact: 'header.payload.signature', artifactHash: 'A'.repeat(43), kid: 'kid-1' };
 			},
 		} as any,
@@ -839,6 +842,7 @@ for (const failure of ['inspect', 'app-read', 'app-missing'] as const) {
 		});
 		assert.equal(signed.state, 'REFUSED');
 		assert.equal(signed.errorCode, code);
+		assert.equal(signed.refusalDecidedUnderLock, failure === 'inspect' ? true : undefined);
 		assert.equal(signed.runningImageDigest, previousDigest);
 		assert.equal(upgradeCalls, 0);
 		assert.equal(inspectTimeout, failure === 'inspect' ? UPGRADE_INSPECT_AGENT_TIMEOUT_MS : undefined);
@@ -883,6 +887,84 @@ for (const [path, payload] of [
 		assert.equal(inspectTimeout, INSTALL_INSPECT_AGENT_TIMEOUT_MS);
 	});
 }
+
+test('a resumed upgrade gets no acknowledgement while the first is mid-swap, and can be refused only afterwards', async (t) => {
+	const fastify = Fastify();
+	t.after(() => fastify.close());
+	const digest = `sha256:${'f'.repeat(64)}`;
+	let finishSwap!: () => void;
+	const swapGate = new Promise<void>((resolve) => { finishSwap = resolve; });
+	let swapStarted!: () => void;
+	const swapping = new Promise<void>((resolve) => { swapStarted = resolve; });
+	let inspectCalls = 0;
+	const signed: any[] = [];
+	await fastify.register(hubFacingRoutes({
+		auth: { verify: async (workspaceId: string) => ({ workspaceId }) } as any,
+		deployment: {
+			publicUrlFor: () => undefined,
+			upgradeMcpV3: async () => {
+				swapStarted();
+				await swapGate;
+				return { app: { appId: 'cluster-app-1', manifestDigest: digest, imageDigest: digest, updatedAt: new Date() }, swapStrategy: 'STOP_THEN_CREATE' };
+			},
+		} as any,
+		lifecycle: {} as any,
+		repositories: {
+			apps: { findOne: async () => ({ image: 'registry.example/app' }) },
+			nodes: { findOne: async () => ({ nodeId: 'node-1' }) },
+		} as any,
+		agentClient: {
+			request: async () => {
+				inspectCalls += 1;
+				// Only the first inspect succeeds, so a later command is refused.
+				return inspectCalls === 1
+					? { status: 200, body: { imageDigest: digest, manifestDigest: digest } }
+					: { status: 500, body: {} };
+			},
+		} as any,
+		baseDomain: 'apps.example.com',
+		mcpSecurity: {
+			consumeUpgradeCommandV3: async () => ({
+				revision: 2, runtimeInstallationId: 'runtime-1', clusterAppId: 'cluster-app-1',
+				targetImageDigest: digest, targetManifestDigest: digest,
+			}),
+		} as any,
+		mcpV2Enabled: false, mcpV3Enabled: true, mcpReconfigureEnabled: true, mcpUpgradeEnabled: true,
+		clusterMasterIdentity: {
+			signUpgradeAcknowledgement: async (input: any) => {
+				signed.push(input);
+				return { compact: 'h.p.s', artifactHash: 'A'.repeat(43), kid: 'kid-1' };
+			},
+		} as any,
+		mcpReleaseAuthorityJwks: [],
+	}));
+	await fastify.ready();
+	const upgrade = () => fastify.inject({
+		method: 'POST', url: '/w/workspace-1/api/v1/mcp/v3/apps/runtime-1/upgrade',
+		headers: { authorization: 'Bearer test' },
+		payload: {
+			upgradeCommandJws: 'signed', issuer: 'urn:privos:hub:deployment-1', deploymentId: 'deployment-1',
+			generationId: 'generation-1', generationNumber: 1, clusterAppId: 'cluster-app-1', mcpAppId: 'mcp-app-1',
+			resourceManifestHash: 'r'.repeat(43), runtimeResourceInventoryHash: 'i'.repeat(43),
+		},
+	});
+
+	const first = upgrade().then((response) => response);
+	await swapping;
+	const resumed = await upgrade();
+	assert.equal(resumed.statusCode, 409);
+	assert.deepEqual(resumed.json(), {
+		error: 'upgrade_in_progress', clusterAppId: 'cluster-app-1', runtimeInstallationId: 'runtime-1', revision: 2,
+	});
+	assert.equal(inspectCalls, 1, 'no inspect while the installation is held');
+	assert.equal(signed.length, 0, 'nothing may be signed mid-swap');
+
+	finishSwap();
+	assert.equal((await first).statusCode, 200);
+	const later = await upgrade();
+	assert.equal(later.json().state, 'REFUSED', 'the installation is released once the swap ends');
+	assert.equal(signed.at(-1).refusalDecidedUnderLock, true);
+});
 
 /**
  * The dispatch 409 used to be silent. When every app container in the fleet
