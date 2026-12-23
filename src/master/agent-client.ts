@@ -27,6 +27,17 @@ export const DEFAULT_AGENT_TIMEOUT_MS = 30_000;
  * for the agent and an answer that arrives in time is never cut off. The Hub waits 65 s.
  */
 export const DISPATCH_AGENT_TIMEOUT_MS = 62_000;
+/**
+ * The image inspect that precedes an upgrade swap includes a cold `docker pull`. The Hub gives the whole upgrade call
+ * 120 s, so this stays well under it to leave time for the swap and the signed acknowledgement. The agent does not
+ * abort the pull when this fires, so a retry can find the image already cached.
+ */
+export const UPGRADE_INSPECT_AGENT_TIMEOUT_MS = 75_000;
+/**
+ * The same cold pull on the install routes and the preflight inspect. The Hub gives each of those calls 120 s (`DEPLOY_TIMEOUT_MS`), so this stays
+ * below it to leave time for the deploy that follows.
+ */
+export const INSTALL_INSPECT_AGENT_TIMEOUT_MS = 75_000;
 
 export class AgentClient {
 	constructor(private readonly cipher: KeyCipher) {}
