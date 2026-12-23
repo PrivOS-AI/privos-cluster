@@ -34,7 +34,7 @@ export const DISPATCH_AGENT_TIMEOUT_MS = 62_000;
  */
 export const UPGRADE_INSPECT_AGENT_TIMEOUT_MS = 75_000;
 /**
- * The same cold pull on the install routes. The Hub gives an install call 120 s (`DEPLOY_TIMEOUT_MS`), so this stays
+ * The same cold pull on the install routes and the preflight inspect. The Hub gives each of those calls 120 s (`DEPLOY_TIMEOUT_MS`), so this stays
  * below it to leave time for the deploy that follows.
  */
 export const INSTALL_INSPECT_AGENT_TIMEOUT_MS = 75_000;

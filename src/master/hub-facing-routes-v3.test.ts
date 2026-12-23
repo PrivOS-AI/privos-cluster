@@ -846,6 +846,7 @@ for (const failure of ['inspect', 'app-read', 'app-missing'] as const) {
 }
 
 for (const [path, payload] of [
+	['mcp/images/inspect', { image: 'registry.example/app', digest: 'sha256:x' }],
 	['mcp/apps/install', { deploymentGrant: 'signed' }],
 	['mcp/v3/apps/install', { deploymentGrantJws: 'signed' }],
 ] as const) {

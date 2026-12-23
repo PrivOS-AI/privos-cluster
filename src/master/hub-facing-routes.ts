@@ -437,7 +437,7 @@ export function hubFacingRoutes(deps: {
 			if (!deps.mcpSecurity) return reply.code(404).send({ error: 'mcp_install_v2_disabled' });
 			const node = await deps.repositories.nodes.findOne({ status: 'ACTIVE' });
 			if (!node) return reply.code(409).send({ error: 'CAPACITY_UNAVAILABLE' });
-			const response = await deps.agentClient.request(node, workspaceId(req), 'POST', '/api/v1/mcp/images/inspect', req.body);
+			const response = await deps.agentClient.request(node, workspaceId(req), 'POST', '/api/v1/mcp/images/inspect', req.body, INSTALL_INSPECT_AGENT_TIMEOUT_MS);
 			if (response.status >= 300) return sendAgent(reply, response);
 			return reply.send(response.body);
 		});
